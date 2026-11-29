@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -65,53 +66,143 @@ func RelayTargetFromProfile(p *appctlpb.ClientProfile) RelayTarget {
 	return RelayTarget{Address: address, Port: port}
 }
 
-// ResolveRelay returns the entrance as one IPv4 literal or a reason.
-func ResolveRelay(address string, timeout time.Duration) (string, string) {
+// HostPort joins host and port, putting an IPv6 address in brackets:
+// "192.0.2.10:443", "[2001:db8::1]:443".
+func HostPort(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// ResolveRelay returns the addresses to try for the entrance, in the order
+// the core would use them, or a reason. An IP literal is the only candidate;
+// a domain name gives every address it resolves to, IPv4 and IPv6, in the
+// resolver's order (the core dials the first one).
+func ResolveRelay(address string, timeout time.Duration) ([]net.IP, string) {
 	if ip := net.ParseIP(address); ip != nil {
-		if v4 := ip.To4(); v4 != nil && !strings.Contains(address, ":") {
-			return v4.String(), ""
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
 		}
-		return "", "当前节点测速仅支持 IPv4"
+		return []net.IP{ip}, ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, address)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", "中转域名解析超时"
+			return nil, "中转域名解析超时"
 		}
-		return "", "中转域名解析失败"
+		return nil, "中转域名解析失败"
 	}
-	unique := make(map[string]bool)
+	var ips []net.IP
+	seen := make(map[string]bool)
 	for _, a := range addrs {
-		if v4 := a.IP.To4(); v4 != nil {
-			unique[v4.String()] = true
+		ip := a.IP
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
 		}
-	}
-	switch len(unique) {
-	case 0:
-		return "", "中转域名未解析到 IPv4 地址"
-	case 1:
-		for ip := range unique {
-			return ip, ""
+		if ip == nil || ip.IsUnspecified() || seen[ip.String()] {
+			continue
 		}
+		seen[ip.String()] = true
+		ips = append(ips, ip)
 	}
-	return "", "中转域名对应多个 IPv4，无法唯一确定测试目标"
+	if len(ips) == 0 {
+		return nil, "中转域名没有解析到地址"
+	}
+	return ips, ""
 }
 
-// EntranceLatency measures direct TCP connect time to an IPv4 entrance.
-func EntranceLatency(ipv4 string, port, count int, timeout time.Duration) Result {
+// NoIPv6 is shown when the entrance is IPv6 and this computer has no IPv6
+// network that can reach it.
+const NoIPv6 = "本机没有可用的 IPv6 网络，无法连接 IPv6 中转入口；请换用 IPv4 线路或开启本机/路由器的 IPv6"
+
+// ErrNoIPv6 carries NoIPv6.
+var ErrNoIPv6 = errors.New(NoIPv6)
+
+// IPv6Source returns the source address Windows would use to reach ip. A UDP
+// "connect" only picks the route and the source address; nothing is sent.
+// It is a variable so tests can stand in for this computer's network.
+var IPv6Source = func(ip net.IP) (net.IP, error) {
+	c, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: ip, Port: 9})
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).IP, nil
+}
+
+// IPv6Route reports ErrNoIPv6 when ip is IPv6 and this computer has no
+// usable IPv6 route to it: no route at all, or only a Teredo tunnel
+// (2001::/32) or link-local address to send from. IPv4 is never checked.
+func IPv6Route(ip net.IP) error {
+	if ip.To4() != nil {
+		return nil
+	}
+	src, err := IPv6Source(ip)
+	if err != nil || src == nil || src.IsUnspecified() {
+		return ErrNoIPv6
+	}
+	if ip.IsLoopback() {
+		return nil
+	}
+	if src.IsLoopback() || src.IsLinkLocalUnicast() || isTeredo(src) {
+		return ErrNoIPv6
+	}
+	return nil
+}
+
+func isTeredo(ip net.IP) bool {
+	return len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0 && ip[3] == 0
+}
+
+// EntranceLatency measures direct TCP connect time to the entrance. The
+// candidates are tried in order until one connects; that one takes the
+// remaining attempts and is returned with the result. When none connects,
+// the attempts go to the first candidate, the one the core uses. IPv6
+// candidates this computer cannot reach are skipped; when that leaves none,
+// the result says there is no IPv6.
+func EntranceLatency(ips []net.IP, port, count int, timeout time.Duration) (Result, net.IP) {
+	var reachable []net.IP
+	for _, ip := range ips {
+		if IPv6Route(ip) == nil {
+			reachable = append(reachable, ip)
+		}
+	}
+	if len(ips) == 0 {
+		return Result{TotalCount: count, Errors: []string{"没有可测的中转地址"}}, nil
+	}
+	if len(reachable) == 0 {
+		return Result{TotalCount: count, Errors: []string{NoIPv6}}, ips[0]
+	}
 	samples := make([]Sample, 0, count)
-	for i := 0; i < count; i++ {
-		samples = append(samples, measureTCPConnect(ipv4, port, timeout))
+	chosen := reachable[0]
+	if count > 0 {
+		var first Sample
+		for i, ip := range reachable {
+			s := measureTCPConnect(ip, port, timeout)
+			if i == 0 {
+				first = s
+			}
+			if s.OK {
+				chosen, first = ip, s
+				break
+			}
+		}
+		samples = append(samples, first)
 	}
-	return NewResult(samples)
+	for len(samples) < count {
+		samples = append(samples, measureTCPConnect(chosen, port, timeout))
+	}
+	return NewResult(samples), chosen
 }
 
-func measureTCPConnect(ipv4 string, port int, timeout time.Duration) Sample {
+func measureTCPConnect(ip net.IP, port int, timeout time.Duration) Sample {
 	d := net.Dialer{Timeout: timeout}
+	network := "tcp4"
+	if ip.To4() == nil {
+		network = "tcp6"
+	}
 	start := time.Now()
-	conn, err := d.Dial("tcp4", net.JoinHostPort(ipv4, strconv.Itoa(port)))
+	conn, err := d.Dial(network, HostPort(ip.String(), port))
 	elapsed := time.Since(start)
 	if err != nil {
 		return Sample{Err: tcpFailureReason(err, timeout)}
@@ -137,6 +228,10 @@ func tcpFailureReason(err error, timeout time.Duration) string {
 			return "目标主机不可达"
 		case e == wsaeConnReset:
 			return "连接被重置"
+		case e == wsaeAFNoSupport:
+			return "本机未启用 IPv6"
+		case e == wsaeAddrNotAvail:
+			return "本机没有可用的源地址"
 		}
 	}
 	return failureReason(err)

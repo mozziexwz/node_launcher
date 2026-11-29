@@ -198,3 +198,21 @@ func TestImportLegacyFolder(t *testing.T) {
 		t.Fatalf("older state file: %+v %v", result, err)
 	}
 }
+
+// An IPv6 entrance is listed in canonical form with brackets; a non-public
+// one is turned away at import with the reason.
+func TestImportIPv6Entrance(t *testing.T) {
+	l := NewLayout(t.TempDir())
+	src := t.TempDir()
+	v6 := filepath.Join(src, "IPv6中转.json")
+	writeFile(t, v6, []byte(strings.Replace(string(exampleConfig(t)), `"192.0.2.10"`, `"2001:4860:4860:0:0:0:0:8888"`, 1)))
+	entry, err := l.ImportConfig(v6, false)
+	if err != nil || entry.Err != nil || entry.Entrance != "[2001:4860:4860::8888]:8964" {
+		t.Fatalf("entry %+v %v", entry, err)
+	}
+	ula := filepath.Join(src, "内网.json")
+	writeFile(t, ula, []byte(strings.Replace(string(exampleConfig(t)), `"192.0.2.10"`, `"fd00::10"`, 1)))
+	if _, err := l.ImportConfig(ula, false); err == nil || !strings.Contains(err.Error(), "不是公网 IPv6 地址") {
+		t.Fatalf("ULA entrance imported: %v", err)
+	}
+}

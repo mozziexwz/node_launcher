@@ -82,6 +82,9 @@ export interface Check {
     game: Result
     dns: DNSCheck
     transport: Transport // what carried the game check
+    // What to do when the entrance is IPv6 and this computer has no IPv6
+    // network, else ''.
+    noIPv6: string
 }
 
 export interface DNSCheck {

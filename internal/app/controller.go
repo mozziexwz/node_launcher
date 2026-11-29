@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	mlog "github.com/enfein/mieru/v3/pkg/log"
 
 	"github.com/mozziexwz/node_launcher/internal/engine"
@@ -92,12 +93,16 @@ type System interface {
 // CheckFuncs are the network checks; nil fields use the probe package.
 type CheckFuncs struct {
 	ExitIP          func(ctx context.Context, p probe.Proxy) (string, error)
-	ResolveEntrance func(address string, timeout time.Duration) (ip, reason string)
-	Entrance        func(ip string, port, count int, timeout time.Duration) probe.Result
-	FullPath        func(p probe.Proxy, addr string, port int, opts probe.FullPathOptions) probe.Result
-	GameDNS         func(ctx context.Context) probe.DNSResult
+	ResolveEntrance func(address string, timeout time.Duration) (ips []net.IP, reason string)
+	// Entrance measures the first candidate that connects and returns it.
+	Entrance func(ips []net.IP, port, count int, timeout time.Duration) (probe.Result, net.IP)
+	FullPath func(p probe.Proxy, addr string, port int, opts probe.FullPathOptions) probe.Result
+	GameDNS  func(ctx context.Context) probe.DNSResult
 	// Hello is the UDP start's check that the tunnel reaches the node.
 	Hello func(p probe.Proxy, timeout time.Duration) error
+	// IPv6Route reports probe.ErrNoIPv6 when this computer cannot reach an
+	// IPv6 entrance; IPv4 always passes.
+	IPv6Route func(ip net.IP) error
 }
 
 func (c *CheckFuncs) fillDefaults() {
@@ -119,6 +124,36 @@ func (c *CheckFuncs) fillDefaults() {
 	if c.Hello == nil {
 		c.Hello = probe.Hello
 	}
+	if c.IPv6Route == nil {
+		c.IPv6Route = probe.IPv6Route
+	}
+}
+
+// missingIPv6 returns probe.ErrNoIPv6 when every entrance of the profile is
+// an IPv6 address this computer cannot reach, so the core could never
+// connect. Entrances given by domain name are resolved by the core and not
+// judged here.
+func (c *CheckFuncs) missingIPv6(p *appctlpb.ClientProfile) error {
+	var v6 []net.IP
+	for _, s := range p.GetServers() {
+		if s.GetDomainName() != "" {
+			return nil
+		}
+		ip := net.ParseIP(s.GetIpAddress())
+		if ip == nil || ip.To4() != nil {
+			return nil
+		}
+		v6 = append(v6, ip)
+	}
+	if len(v6) == 0 {
+		return nil
+	}
+	for _, ip := range v6 {
+		if c.IPv6Route(ip) == nil {
+			return nil
+		}
+	}
+	return probe.ErrNoIPv6
 }
 
 // gameDNS resolves the game's host names through this computer's DNS, and
@@ -513,6 +548,9 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := c.deps.Checks.missingIPv6(cfg.Profile); err != nil {
+		return nil, nil, err
+	}
 	if pw := cfg.Profile.GetUser().GetPassword(); pw != "" {
 		c.log.AddSecret(pw)
 		secrets = append(secrets, pw)
@@ -811,7 +849,7 @@ func (c *Controller) FixConflict(fix string) ([]string, error) {
 type CheckResult struct {
 	ExitIP         string
 	ExitIPError    string
-	EntranceTarget string // "ip:port" when one entrance could be chosen
+	EntranceTarget string // the address measured, "192.0.2.10:443" or "[2001:db8::1]:443"
 	Entrance       probe.Result
 	GameTarget     string
 	Game           probe.Result
@@ -819,6 +857,9 @@ type CheckResult struct {
 	// Transport carried the full-path check; the entrance check is a TCP
 	// connect to the same port either way.
 	Transport string
+	// NoIPv6: the entrance is IPv6 and this computer has no IPv6 network
+	// that reaches it (probe.NoIPv6 says what to do).
+	NoIPv6 bool
 }
 
 // Check runs the exit-IP lookup, the entrance TCP latency, the full-path game
@@ -844,23 +885,45 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 		if cfg, err = c.deps.Layout.LoadConfig(s.CurrentConfig); err != nil {
 			return CheckResult{}, err
 		}
-		// Without a fallback: a UDP check that fails shows the user why.
 		transport = startTransport(cfg, s.Transport)
-		if eng, err = c.startCore(cfg, transport); err != nil {
-			return CheckResult{}, err
-		}
-		defer eng.Close()
 	default:
 		return CheckResult{}, ErrBusy
 	}
 
 	checks := c.deps.Checks
+	result := CheckResult{GameTarget: probe.HostPort(s.ProbeTarget.Address, s.ProbeTarget.Port), Transport: transport}
+	target := probe.RelayTargetFromProfile(cfg.Profile)
+
+	// An IPv6 entrance this computer cannot reach: the core could not
+	// connect either, so all three say why instead of each failing on its own.
+	noIPv6 := checks.missingIPv6(cfg.Profile)
+	if noIPv6 == nil && eng == nil {
+		// Without a fallback: a UDP check that fails shows the user why.
+		var err error
+		if eng, err = c.startCore(cfg, transport); err != nil {
+			return CheckResult{}, err
+		}
+		defer eng.Close()
+	}
+
 	dns := make(chan probe.DNSResult, 1)
 	go func() { dns <- checks.GameDNS(ctx) }()
 
+	if noIPv6 != nil {
+		result.NoIPv6 = true
+		if target.Err == "" {
+			result.EntranceTarget = probe.HostPort(target.Address, target.Port)
+		}
+		result.ExitIPError = noIPv6.Error()
+		result.Entrance = probe.Unavailable(noIPv6.Error())
+		result.Game = probe.Unavailable(noIPv6.Error())
+		result.DNS = <-dns
+		c.logCheck(result)
+		return result, nil
+	}
+
 	user, password := eng.Credential()
 	proxy := probe.Proxy{Addr: eng.Addr().String(), User: user, Password: password}
-	result := CheckResult{GameTarget: fmt.Sprintf("%s:%d", s.ProbeTarget.Address, s.ProbeTarget.Port), Transport: transport}
 
 	if ip, err := checks.ExitIP(ctx, proxy); err != nil {
 		result.ExitIPError = err.Error()
@@ -868,16 +931,20 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 		result.ExitIP = ip
 	}
 
-	target := probe.RelayTargetFromProfile(cfg.Profile)
 	switch {
 	case target.Err != "":
 		result.Entrance = probe.Unavailable(target.Err)
 	default:
-		if ip, reason := checks.ResolveEntrance(target.Address, probe.AttemptTimeout); reason != "" {
+		if ips, reason := checks.ResolveEntrance(target.Address, probe.AttemptTimeout); reason != "" {
 			result.Entrance = probe.Unavailable(reason)
 		} else {
-			result.EntranceTarget = fmt.Sprintf("%s:%d", ip, target.Port)
-			result.Entrance = checks.Entrance(ip, target.Port, probe.DefaultSampleCount, probe.AttemptTimeout)
+			var used net.IP
+			result.Entrance, used = checks.Entrance(ips, target.Port, probe.DefaultSampleCount, probe.AttemptTimeout)
+			if used != nil {
+				result.EntranceTarget = probe.HostPort(used.String(), target.Port)
+			}
+			// A domain that resolves only to IPv6 this computer cannot reach.
+			result.NoIPv6 = len(result.Entrance.Errors) == 1 && result.Entrance.Errors[0] == probe.NoIPv6
 		}
 	}
 
@@ -889,13 +956,17 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 		result.Game = probe.Unavailable(udpBlocked)
 	}
 	result.DNS = <-dns
-	dnsText := result.DNS.Compact()
-	if detail := result.DNS.Detail(); detail != "" {
+	c.logCheck(result)
+	return result, nil
+}
+
+func (c *Controller) logCheck(r CheckResult) {
+	dnsText := r.DNS.Compact()
+	if detail := r.DNS.Detail(); detail != "" {
 		dnsText += "：" + detail
 	}
-	c.log.Printf(logx.App, "网络检测（%s）：到游戏服务器 IPv4 %s；到中转 %s；到游戏 %s；本机 DNS %s", strings.ToUpper(transport),
-		orText(result.ExitIP, result.ExitIPError), result.Entrance.Compact(), result.Game.Compact(), dnsText)
-	return result, nil
+	c.log.Printf(logx.App, "网络检测（%s）：到游戏服务器 IPv4 %s；到中转 %s；到游戏 %s；本机 DNS %s", strings.ToUpper(r.Transport),
+		orText(r.ExitIP, r.ExitIPError), r.Entrance.Compact(), r.Game.Compact(), dnsText)
 }
 
 // GameDNS checks whether this computer resolves the game's host names; the

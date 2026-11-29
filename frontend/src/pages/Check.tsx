@@ -24,8 +24,14 @@ export function checkLabel(c: CheckState) {
 // failed in one word.
 export function shortResult(r: Result) {
     if (r.ok) return r.text
+    if (r.text.includes(noIPv6Short)) return '本机无 IPv6'
     return r.text.includes('超时') ? '超时' : '失败'
 }
+
+// noIPv6Short stands in for each row when the whole check failed for want of
+// IPv6; the banner says what to do once.
+const noIPv6Short = '本机没有可用的 IPv6 网络'
+
 
 export function CheckPage(props: {overview: Overview, check: CheckState}) {
     const o = props.overview
@@ -33,6 +39,8 @@ export function CheckPage(props: {overview: Overview, check: CheckState}) {
     const r = c.result
     const hasCurrent = o.configs.some(x => x.current && !x.error)
     const pending = <span className="none">{c.running ? '检测中…' : '—'}</span>
+    // Without IPv6 nothing reached the IPv6 entrance; the rows say so briefly.
+    const short = (text: string) => r && r.noIPv6 && text.includes(noIPv6Short) ? '未测得：' + noIPv6Short : text
 
     return (
         <div className="page">
@@ -46,22 +54,23 @@ export function CheckPage(props: {overview: Overview, check: CheckState}) {
                 </p>
                 {!hasCurrent && <Banner kind="warn">请先在“加速”页选择节点配置。</Banner>}
                 {c.error && <Banner kind="error">{c.error}</Banner>}
+                {r && r.noIPv6 && <Banner kind="warn">{r.noIPv6}</Banner>}
                 <dl className="check">
                     <dt>当前到游戏服务器 IPv4</dt>
                     <dd className={r ? (r.exitIP ? 'ok' : 'bad') : ''}>
-                        {r ? r.exitIP || '查询失败：' + r.exitIPError : pending}
+                        {r ? r.exitIP || (r.noIPv6 ? '查询失败：' + noIPv6Short : '查询失败：' + r.exitIPError) : pending}
                     </dd>
                     <dt>当前到中转服务器延迟</dt>
                     <dd className={r ? (r.entrance.ok ? 'ok' : 'bad') : ''}>
                         {r ? <>
-                            {r.entrance.text}
+                            {short(r.entrance.text)}
                             {r.entranceTarget && <span className="target">{r.entranceTarget}　{r.entrance.detail}</span>}
                         </> : pending}
                     </dd>
                     <dt>当前到游戏服务器延迟</dt>
                     <dd className={r ? (r.game.ok ? 'ok' : 'bad') : ''}>
                         {r ? <>
-                            {r.game.text}
+                            {short(r.game.text)}
                             <span className="target">{r.gameTarget}　经 {r.transport.toUpperCase()}　{r.game.detail}</span>
                         </> : pending}
                     </dd>

@@ -326,7 +326,7 @@ func describeConfig(name, path string) ConfigEntry {
 	entry.Profile = cfg.Profile.GetProfileName()
 	_, entry.UDP = cfg.Transports()
 	if t := probe.RelayTargetFromProfile(cfg.Profile); t.Err == "" {
-		entry.Entrance = fmt.Sprintf("%s:%d", t.Address, t.Port)
+		entry.Entrance = probe.HostPort(t.Address, t.Port)
 	} else {
 		entry.Entrance = t.Err
 	}

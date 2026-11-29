@@ -87,6 +87,9 @@ type CheckDTO struct {
 	Game           ResultDTO `json:"game"`
 	DNS            DNSDTO    `json:"dns"`
 	Transport      string    `json:"transport"` // tcp | udp: what carried the game check
+	// NoIPv6 is what to do when the entrance is IPv6 and this computer has
+	// no IPv6 network, else "".
+	NoIPv6 string `json:"noIPv6"`
 }
 
 // DNSDTO is whether this computer resolves the game's host names.
@@ -199,7 +202,15 @@ func toCheckDTO(r app.CheckResult) CheckDTO {
 		EntranceTarget: r.EntranceTarget, Entrance: toResultDTO(r.Entrance),
 		GameTarget: r.GameTarget, Game: toResultDTO(r.Game),
 		DNS: toDNSDTO(r.DNS), Transport: r.Transport,
+		NoIPv6: noIPv6Text(r.NoIPv6),
 	}
+}
+
+func noIPv6Text(missing bool) string {
+	if missing {
+		return probe.NoIPv6
+	}
+	return ""
 }
 
 func toDNSDTO(r probe.DNSResult) DNSDTO {

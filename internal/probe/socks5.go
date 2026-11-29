@@ -208,11 +208,13 @@ func isTimeout(err error) bool {
 
 // Windows socket error codes, matched alongside the portable syscall values.
 const (
-	wsaeConnRefused = syscall.Errno(10061)
-	wsaeConnReset   = syscall.Errno(10054)
-	wsaeNetUnreach  = syscall.Errno(10051)
-	wsaeHostUnreach = syscall.Errno(10065)
-	wsaeTimedOut    = syscall.Errno(10060)
+	wsaeConnRefused  = syscall.Errno(10061)
+	wsaeConnReset    = syscall.Errno(10054)
+	wsaeNetUnreach   = syscall.Errno(10051)
+	wsaeHostUnreach  = syscall.Errno(10065)
+	wsaeTimedOut     = syscall.Errno(10060)
+	wsaeAFNoSupport  = syscall.Errno(10047) // e.g. IPv6 turned off on this computer
+	wsaeAddrNotAvail = syscall.Errno(10049)
 )
 
 func errnoOf(err error) (syscall.Errno, bool) {
