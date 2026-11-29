@@ -135,6 +135,13 @@ func TestParseConfigRejectsNonPublicIPv6(t *testing.T) {
 		{"ff02::1", "组播地址"},
 		{"fec0::1", "保留地址"},
 		{"::192.0.2.10", "保留地址"},
+		{"2001:0:4136:e378::1", "Teredo 隧道地址"},
+		{"2002:c000:20a::1", "6to4 隧道地址"},
+		{"2001:2::1", "保留地址"},
+		{"2001:10::1", "保留地址"},
+		{"2001:2f::1", "保留地址"},
+		{"5f00::1", "保留地址"},
+		{"64:ff9b::c000:20a", "保留地址"},
 	} {
 		_, err := ParseConfig(withEntrance(t, loadExample(t), c.in, ""))
 		if err == nil || !strings.Contains(err.Error(), c.want) {

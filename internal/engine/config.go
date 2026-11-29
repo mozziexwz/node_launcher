@@ -104,9 +104,35 @@ func EntranceIP(text string) (net.IP, error) {
 	return ip, nil
 }
 
+type ipv6Block struct {
+	block *net.IPNet
+	kind  string
+}
+
+func mustIPv6Block(cidr, kind string) ipv6Block {
+	_, block, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic(err)
+	}
+	return ipv6Block{block, kind}
+}
+
+// specialIPv6 are blocks inside 2000::/3 that are no public host's address,
+// as the website's relay target check (internal/executor/validation.go)
+// also refuses them.
+var specialIPv6 = []ipv6Block{
+	mustIPv6Block("2001::/32", "Teredo 隧道地址"),
+	mustIPv6Block("2002::/16", "6to4 隧道地址"),
+	mustIPv6Block("2001:db8::/32", "文档示例地址"),
+	mustIPv6Block("3fff::/20", "文档示例地址"),
+	mustIPv6Block("2001:2::/48", "保留地址"),  // benchmarking
+	mustIPv6Block("2001:10::/28", "保留地址"), // ORCHID
+	mustIPv6Block("2001:20::/28", "保留地址"), // ORCHIDv2
+}
+
 // nonPublicIPv6 names why a 16-byte address is not a public IPv6 entrance,
 // or returns "" when it is one. Public means inside the global unicast
-// block 2000::/3 and outside the documentation prefixes.
+// block 2000::/3 and outside the special blocks above.
 func nonPublicIPv6(ip net.IP) string {
 	switch {
 	case ip.IsLoopback():
@@ -119,11 +145,13 @@ func nonPublicIPv6(ip net.IP) string {
 		return "组播地址"
 	case ip[0]&0xfe == 0xfc: // fc00::/7
 		return "内网地址（ULA）"
-	case ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8, // 2001:db8::/32
-		ip[0] == 0x3f && ip[1] == 0xff && ip[2]&0xf0 == 0: // 3fff::/20
-		return "文档示例地址"
 	case ip[0]&0xe0 != 0x20: // outside 2000::/3
 		return "保留地址"
+	}
+	for _, s := range specialIPv6 {
+		if s.block.Contains(ip) {
+			return s.kind
+		}
 	}
 	return ""
 }
