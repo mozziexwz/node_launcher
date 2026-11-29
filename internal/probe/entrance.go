@@ -220,6 +220,8 @@ func tcpFailureReason(err error, timeout time.Duration) string {
 	}
 	if e, ok := errnoOf(err); ok {
 		switch {
+		case e == wsaeTimedOut: // Windows gave up before our deadline
+			return fmt.Sprintf("连接超时（%d ms）", timeout.Milliseconds())
 		case e == wsaeConnRefused:
 			return "目标拒绝连接"
 		case e == wsaeNetUnreach:

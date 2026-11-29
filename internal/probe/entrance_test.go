@@ -3,7 +3,9 @@ package probe
 import (
 	"errors"
 	"net"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -132,15 +134,36 @@ func TestEntranceLatencyIPv6Loopback(t *testing.T) {
 	if r.SuccessCount != 3 || used.String() != "::1" {
 		t.Fatalf("result = %+v via %v", r, used)
 	}
-	// A deadline that has already passed stands for an entrance that never answers.
-	r, _ = EntranceLatency(ips("::1"), port, 1, time.Nanosecond)
-	if r.SuccessCount != 0 || !strings.HasPrefix(r.Errors[0], "连接超时") {
-		t.Fatalf("timeout: %+v", r)
-	}
 	stop()
 	r, _ = EntranceLatency(ips("::1"), port, 2, 2*time.Second)
 	if r.SuccessCount != 0 || len(r.Errors) != 1 || r.Errors[0] != "目标拒绝连接" {
 		t.Fatalf("closed port: %+v", r)
+	}
+}
+
+// A timeout, a refusal and a missing route each say what happened. Loopback
+// cannot be made to time out reliably (a connect there completes at once),
+// so the reasons are checked on the errors a dial returns.
+func TestTCPFailureReasons(t *testing.T) {
+	dialErr := func(errno syscall.Errno) error {
+		return &net.OpError{Op: "dial", Net: "tcp6", Err: os.NewSyscallError("connectex", errno)}
+	}
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&net.OpError{Op: "dial", Net: "tcp6", Err: os.ErrDeadlineExceeded}, "连接超时（2000 ms）"},
+		{dialErr(wsaeTimedOut), "连接超时（2000 ms）"},
+		{dialErr(wsaeConnRefused), "目标拒绝连接"},
+		{dialErr(wsaeNetUnreach), "目标网络不可达"},
+		{dialErr(wsaeHostUnreach), "目标主机不可达"},
+		{dialErr(wsaeConnReset), "连接被重置"},
+		{dialErr(wsaeAFNoSupport), "本机未启用 IPv6"},
+		{dialErr(wsaeAddrNotAvail), "本机没有可用的源地址"},
+	} {
+		if got := tcpFailureReason(c.err, 2*time.Second); got != c.want {
+			t.Errorf("%v: %q, want %q", c.err, got, c.want)
+		}
 	}
 }
 
