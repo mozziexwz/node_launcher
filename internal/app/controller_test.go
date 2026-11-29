@@ -683,6 +683,10 @@ type checkMode struct {
 	entranceFails bool
 	missingV2     bool
 	gameDNSFails  bool
+	// noIPv6 stands for a computer with no usable IPv6 network.
+	noIPv6 bool
+	// resolved, when set, is what the entrance domain resolves to.
+	resolved []string
 }
 
 var currentCheckMode checkMode
@@ -701,19 +705,38 @@ func (h *harness) fakeChecks() CheckFuncs {
 			}
 			return "198.51.100.9", nil
 		},
-		ResolveEntrance: func(address string, _ time.Duration) (string, string) {
+		ResolveEntrance: func(address string, _ time.Duration) ([]net.IP, string) {
 			note("resolve " + address)
 			if currentCheckMode.dnsReason != "" {
-				return "", currentCheckMode.dnsReason
+				return nil, currentCheckMode.dnsReason
 			}
-			return address, ""
+			var ips []net.IP
+			for _, a := range currentCheckMode.resolved {
+				ips = append(ips, net.ParseIP(a))
+			}
+			if ips == nil {
+				ips = []net.IP{net.ParseIP(address)}
+			}
+			return ips, ""
 		},
-		Entrance: func(ip string, port, count int, _ time.Duration) probe.Result {
-			note(fmt.Sprintf("entrance %s:%d x%d", ip, port, count))
-			if currentCheckMode.entranceFails {
-				return probe.Unavailable("目标拒绝连接")
+		Entrance: func(ips []net.IP, port, count int, _ time.Duration) (probe.Result, net.IP) {
+			var list []string
+			for _, ip := range ips {
+				list = append(list, probe.HostPort(ip.String(), port))
 			}
-			return samples(3, 165*time.Millisecond)
+			note(fmt.Sprintf("entrance %s x%d", strings.Join(list, ","), count))
+			if currentCheckMode.entranceFails {
+				return probe.Unavailable("目标拒绝连接"), ips[0]
+			}
+			// The last candidate stands for the one that connected.
+			return samples(3, 165*time.Millisecond), ips[len(ips)-1]
+		},
+		IPv6Route: func(ip net.IP) error {
+			note("route " + ip.String())
+			if currentCheckMode.noIPv6 && ip.To4() == nil {
+				return probe.ErrNoIPv6
+			}
+			return nil
 		},
 		FullPath: func(p probe.Proxy, addr string, port int, _ probe.FullPathOptions) probe.Result {
 			note(fmt.Sprintf("full %s:%d via %s as %s", addr, port, p.Addr, p.User))
@@ -836,6 +859,107 @@ func TestCheckEntranceProblemsNeverSuppressGame(t *testing.T) {
 				t.Fatalf("IP failure must stay visible: %+v", r)
 			}
 		})
+	}
+}
+
+// ipv6Config puts the entrance on an IPv6 address, written the way a person
+// might (upper case, uncompressed), to check it is canonicalized.
+func ipv6Config(t *testing.T, address string) func(*harness) {
+	return func(h *harness) {
+		m := exampleConfig(t)
+		server := m["profiles"].([]any)[0].(map[string]any)["servers"].([]any)[0].(map[string]any)
+		server["ipAddress"] = address
+		writeConfig(t, h.layout, "直连.json", m)
+	}
+}
+
+func TestCheckMeasuresIPv6Entrance(t *testing.T) {
+	h, r := runCheck(t, checkMode{}, ipv6Config(t, "2001:4860:4860:0:0:0:0:8888"))
+	if r.NoIPv6 || r.Entrance.Compact() != "165 ms" || r.EntranceTarget != "[2001:4860:4860::8888]:8964" {
+		t.Fatalf("result %+v", r)
+	}
+	if r.ExitIP != "198.51.100.9" || r.Game.Compact() != "221 ms" {
+		t.Fatalf("exit IP and game run as before: %+v", r)
+	}
+	want := "route 2001:4860:4860::8888 | ip 127.0.0.1:40000 session-user-0 | resolve 2001:4860:4860::8888 | entrance [2001:4860:4860::8888]:8964 x3 | full 35.155.204.207:8585 via 127.0.0.1:40000 as session-user-0"
+	if got := h.calls(); got != want {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, want)
+	}
+	if got := h.log.Recent(1)[0].Text; !strings.Contains(got, "到中转 165 ms；") {
+		t.Fatalf("log %q", got)
+	}
+}
+
+// Without IPv6 the core cannot reach an IPv6 entrance: nothing is started
+// and all three say so, instead of each failing on its own.
+func TestCheckWithoutIPv6(t *testing.T) {
+	h, r := runCheck(t, checkMode{noIPv6: true}, ipv6Config(t, "2001:4860:4860::8888"))
+	for name, text := range map[string]string{
+		"exit IP": r.ExitIPError, "entrance": r.Entrance.Compact(), "game": r.Game.Compact(),
+	} {
+		if !strings.Contains(text, probe.NoIPv6) {
+			t.Fatalf("%s %q lacks the no-IPv6 hint", name, text)
+		}
+	}
+	if !r.NoIPv6 || r.EntranceTarget != "[2001:4860:4860::8888]:8964" || !r.DNS.OK() {
+		t.Fatalf("result %+v", r)
+	}
+	if got := h.calls(); got != "route 2001:4860:4860::8888" || len(h.engines) != 0 {
+		t.Fatalf("calls %q, %d cores started", got, len(h.engines))
+	}
+	if got := h.log.Recent(1)[0].Text; !strings.Contains(got, probe.NoIPv6) {
+		t.Fatalf("log %q", got)
+	}
+}
+
+// IPv4 entrances never ask about IPv6, with or without it.
+func TestCheckIPv4EntranceIgnoresMissingIPv6(t *testing.T) {
+	h, r := runCheck(t, checkMode{noIPv6: true}, nil)
+	if r.Entrance.Compact() != "165 ms" || strings.Contains(h.calls(), "route ") {
+		t.Fatalf("entrance %q, calls %s", r.Entrance.Compact(), h.calls())
+	}
+}
+
+// A domain entrance is resolved and every address is offered, IPv4 and IPv6;
+// the target shown is the one that connected.
+func TestCheckDomainEntranceTriesEveryAddress(t *testing.T) {
+	domain := func(h *harness) {
+		m := exampleConfig(t)
+		server := m["profiles"].([]any)[0].(map[string]any)["servers"].([]any)[0].(map[string]any)
+		delete(server, "ipAddress")
+		server["domainName"] = "relay.example.invalid"
+		writeConfig(t, h.layout, "直连.json", m)
+	}
+	h, r := runCheck(t, checkMode{resolved: []string{"192.0.2.10", "2001:4860:4860::8888"}}, domain)
+	if r.EntranceTarget != "[2001:4860:4860::8888]:8964" || !strings.Contains(h.calls(), "entrance 192.0.2.10:8964,[2001:4860:4860::8888]:8964 x3") {
+		t.Fatalf("target %q, calls %s", r.EntranceTarget, h.calls())
+	}
+	if strings.Contains(h.calls(), "route ") {
+		t.Fatalf("a domain entrance is left to the core: %s", h.calls())
+	}
+}
+
+func TestStartRefusesIPv6EntranceWithoutIPv6(t *testing.T) {
+	currentCheckMode = checkMode{noIPv6: true}
+	t.Cleanup(func() { currentCheckMode = checkMode{} })
+	h := newHarness(t, ipv6Config(t, "2001:4860:4860::8888"))
+	_, err := h.c.Start()
+	if !errors.Is(err, probe.ErrNoIPv6) {
+		t.Fatalf("start error %v, want the no-IPv6 hint", err)
+	}
+	if len(h.engines) != 0 || h.loads != 0 || h.c.Status().State != StateIdle {
+		t.Fatalf("%d cores, %d redirector loads, state %v", len(h.engines), h.loads, h.c.Status().State)
+	}
+
+	currentCheckMode = checkMode{}
+	if _, err := h.c.Start(); err != nil {
+		t.Fatalf("with IPv6: %v", err)
+	}
+	if got := h.startedWith[0].Profile.GetServers()[0].GetIpAddress(); got != "2001:4860:4860::8888" {
+		t.Fatalf("core started with %q", got)
+	}
+	if err := h.c.Stop(); err != nil {
+		t.Fatal(err)
 	}
 }
 
