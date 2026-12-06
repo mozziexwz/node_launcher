@@ -138,6 +138,32 @@ func TestConnDiagRequests(t *testing.T) {
 	}
 }
 
+// Fake-IP targets are marked and counted; the DNS takeover's own DoH through
+// the node is left out of the game's records.
+func TestConnDiagFakeIPAndTunnelDoH(t *testing.T) {
+	d, log := newTestDiag(t)
+	d.decision(ConnEvent{Process: "MapleStory.exe", DestIP: "198.18.0.44", Port: 8585, Info: "Proxy SOCKS5://127.0.0.1:40000"})
+	d.request(engine.Request{Command: "CONNECT", Host: "198.18.0.44", Port: 8585, Up: 10, Down: 10})
+	d.request(engine.Request{Command: "CONNECT", Host: "1.1.1.1", Port: 443, Up: 300, Down: 900})
+	d.request(engine.Request{Command: "CONNECT", Host: "8.8.8.8", Port: 443, Up: 300, Down: 900})
+	d.finish()
+	text := strings.Join(connLines(log), "\n")
+	for _, want := range []string{
+		"MapleStory.exe → 198.18.0.44:8585 TCP，加速（Fake-IP，域名可能不在 DNS 接管名单内）",
+		"经节点 198.18.0.44:8585（IPv4 地址，未拿到域名）：上行 10 B，下行 10 B，用时 不到 1 秒（Fake-IP，域名可能不在 DNS 接管名单内）",
+		"经节点的连接 1 条",
+		"2 个目标是软路由的 Fake-IP",
+		"另有 2 条是启动器经节点发出的 DoH 查询",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("log lacks %q", want)
+		}
+	}
+	if strings.Contains(text, "1.1.1.1") {
+		t.Errorf("tunnel DoH written as a game connection:\n%s", text)
+	}
+}
+
 func TestConnDiagLimits(t *testing.T) {
 	d, log := newTestDiag(t)
 	for i := 0; i < maxDecisionLines+30; i++ {

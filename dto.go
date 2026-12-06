@@ -90,6 +90,8 @@ type CheckDTO struct {
 	// NoIPv6 is what to do when the entrance is IPv6 and this computer has
 	// no IPv6 network, else "".
 	NoIPv6 string `json:"noIPv6"`
+	// EntranceNote warns about the entrance measured, else "".
+	EntranceNote string `json:"entranceNote"`
 }
 
 // DNSDTO is whether this computer resolves the game's host names.
@@ -99,6 +101,10 @@ type DNSDTO struct {
 	Advice  string   `json:"advice"` // what to do when it fails, else ""
 	Servers []string `json:"servers"`
 	Failed  []string `json:"failed"` // "us-sso.nexon.io（游戏登录）超时"
+	// FakeIP: the names resolved to a router's Fake-IP; FakeAdvice explains
+	// what that means now.
+	FakeIP     bool   `json:"fakeIP"`
+	FakeAdvice string `json:"fakeAdvice"`
 }
 
 type ImportResultDTO struct {
@@ -202,7 +208,7 @@ func toCheckDTO(r app.CheckResult) CheckDTO {
 		EntranceTarget: r.EntranceTarget, Entrance: toResultDTO(r.Entrance),
 		GameTarget: r.GameTarget, Game: toResultDTO(r.Game),
 		DNS: toDNSDTO(r.DNS), Transport: r.Transport,
-		NoIPv6: noIPv6Text(r.NoIPv6),
+		NoIPv6: noIPv6Text(r.NoIPv6), EntranceNote: r.EntranceNote,
 	}
 }
 
@@ -222,7 +228,11 @@ func toDNSDTO(r probe.DNSResult) DNSDTO {
 	if servers == nil {
 		servers = []string{}
 	}
-	return DNSDTO{OK: r.OK(), Text: r.Compact(), Advice: r.Advice(), Servers: servers, Failed: failed}
+	for _, l := range r.FakeIPs() {
+		failed = append(failed, fmt.Sprintf("%s（%s）%s，Fake-IP", l.Host, l.Purpose, strings.Join(l.Local.Addrs, "、")))
+	}
+	return DNSDTO{OK: r.OK(), Text: r.Compact(), Advice: r.Advice(), Servers: servers, Failed: failed,
+		FakeIP: r.HasFakeIP(), FakeAdvice: r.FakeAdvice()}
 }
 
 func toLogLineDTO(l logx.Line) LogLineDTO {

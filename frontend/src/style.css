@@ -163,6 +163,10 @@ select {
     color: var(--red);
 }
 
+.warn {
+    color: var(--amber);
+}
+
 .empty {
     padding: 28px 0;
     text-align: center;

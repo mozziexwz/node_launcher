@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+
+	"github.com/mozziexwz/node_launcher/internal/dnsx"
 )
 
 // RelayTarget is the single TCP entrance of the active profile, or the reason
@@ -72,10 +74,27 @@ func HostPort(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
+// RelayLookup resolves an entrance domain the way the core does: through
+// the shared dnsx.Entrance, which asks DoH when this computer's DNS answers
+// with a Fake-IP. Tests replace it.
+var RelayLookup = func(ctx context.Context, host string) ([]net.IP, error) {
+	return dnsx.Entrance.LookupIP(ctx, "ip", host)
+}
+
+// The core dials only the first address of an entrance domain, so the shared
+// resolver moves IPv6 addresses this computer cannot reach to the end.
+func init() {
+	dnsx.Entrance.SetIPv6Reachable(func(ip net.IP) bool { return IPv6Route(ip) == nil })
+}
+
+// RelayResolveTimeout bounds resolving the entrance domain: the system
+// lookup, and DoH when the system answer is a Fake-IP or fails.
+const RelayResolveTimeout = 4 * time.Second
+
 // ResolveRelay returns the addresses to try for the entrance, in the order
 // the core would use them, or a reason. An IP literal is the only candidate;
 // a domain name gives every address it resolves to, IPv4 and IPv6, in the
-// resolver's order (the core dials the first one).
+// order the core uses (it dials the first one).
 func ResolveRelay(address string, timeout time.Duration) ([]net.IP, string) {
 	if ip := net.ParseIP(address); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
@@ -85,7 +104,7 @@ func ResolveRelay(address string, timeout time.Duration) ([]net.IP, string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, address)
+	addrs, err := RelayLookup(ctx, address)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, "中转域名解析超时"
@@ -94,8 +113,7 @@ func ResolveRelay(address string, timeout time.Duration) ([]net.IP, string) {
 	}
 	var ips []net.IP
 	seen := make(map[string]bool)
-	for _, a := range addrs {
-		ip := a.IP
+	for _, ip := range addrs {
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
 		}

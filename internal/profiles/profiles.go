@@ -28,6 +28,10 @@ type Game struct {
 	SendDomainToProxy bool
 	TestAddress       string // full-path probe target, canonical public IPv4
 	TestPort          int
+	// DNSDomains are the domain patterns whose DNS lookups the launcher
+	// answers itself while accelerating, with real addresses, so a soft
+	// router's Fake-IP never reaches the game ("*.x" also matches x).
+	DNSDomains []string
 }
 
 // DefaultMapleStory is the process list. It began as the user's ProxyBridge
@@ -67,12 +71,33 @@ func DefaultMapleStory() Game {
 		SendDomainToProxy: true,
 		TestAddress:       "35.155.204.207",
 		TestPort:          8585,
+		DNSDomains:        officialDNSDomains(),
+	}
+}
+
+// officialDNSDomains are the Nexon and official MapleStory domains of every
+// region, the same 16 the node's own rules list (mozziexwz/node,
+// installers/node/msboost.sh), and no private servers. Nexon's anti-cheat
+// closes the game when one of them resolves to a Fake-IP.
+func officialDNSDomains() []string {
+	return []string{
+		// Nexon and its own services: GMS, KMS, JMS, M, MapleStory Worlds
+		"*.nexon.com", "*.nexon.net", "*.nexon.io", "*.nexon.co.jp", "*.nexon.co.kr",
+		"*.nexoncdn.co.kr", "*.nexongames.co.kr", "*.nexonstatic.com", "*.maplestory.com",
+		// Other regions: SEA, Taiwan, China
+		"*.maplesea.com", "*.asiasoftsea.com", "*.playpark.com", "*.playpark.net",
+		"*.beanfun.com", "*.gamania.com", "*.sdo.com",
 	}
 }
 
 // ProcessList joins the processes into ProxyBridge's semicolon-separated form.
 func (g Game) ProcessList() string {
 	return strings.Join(g.Processes, ";")
+}
+
+// DNSDomainList joins DNSDomains into ProxyBridge's semicolon-separated form.
+func (g Game) DNSDomainList() string {
+	return strings.Join(g.DNSDomains, ";")
 }
 
 // Group is a labelled slice of the game's processes, for display only.
@@ -181,6 +206,11 @@ func (g Game) Validate() error {
 	if g.TestPort < 1 || g.TestPort > 65535 {
 		return fmt.Errorf("测速端口无效：%d", g.TestPort)
 	}
+	for _, d := range g.DNSDomains {
+		if err := ValidateDomainPattern(d); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -197,6 +227,23 @@ func ValidateProcessName(name string) error {
 		return fmt.Errorf("进程名不能包含分号：%q", name)
 	case strings.Trim(name, "*") == "":
 		return fmt.Errorf("进程名不能只有通配符：%q", name)
+	}
+	return nil
+}
+
+// ValidateDomainPattern checks one DNS takeover pattern: a name such as
+// "nexon.com" or "*.nexon.com". A pattern that is only wildcards and dots
+// would take over every lookup.
+func ValidateDomainPattern(pattern string) error {
+	switch {
+	case pattern == "":
+		return errors.New("域名不能为空")
+	case strings.ContainsAny(pattern, "; ,\t\r\n\x00"):
+		return fmt.Errorf("域名不能包含分号、逗号或空白：%q", pattern)
+	case strings.Trim(pattern, "*.") == "":
+		return fmt.Errorf("域名不能只有通配符：%q", pattern)
+	case strings.HasSuffix(pattern, "."):
+		return fmt.Errorf("域名不能以点结尾：%q", pattern)
 	}
 	return nil
 }

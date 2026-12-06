@@ -161,3 +161,47 @@ func TestDNSReason(t *testing.T) {
 		t.Fatalf("empty answer %+v", empty)
 	}
 }
+
+// A Clash/Mihomo router with Fake-IP answers every name from 198.18.0.0/15:
+// resolved, so not a failure, but named as Fake-IP everywhere.
+func TestCheckDNSFakeIP(t *testing.T) {
+	fake := map[string][]string{
+		"us-sso.nexon.io":        {"198.18.0.12"},
+		"x-csauth.ngs.nexon.com": {"198.18.0.13"},
+	}
+	r := CheckDNS(context.Background(), gameQueries, fakeLookup(fake, timeout), fakeLookup(resolved, timeout))
+	if !r.OK() || r.Advice() != "" {
+		t.Fatalf("a Fake-IP answer is not a failure: OK %v, advice %q", r.OK(), r.Advice())
+	}
+	if !r.HasFakeIP() || len(r.FakeIPs()) != 2 {
+		t.Fatalf("FakeIPs = %v", r.FakeIPs())
+	}
+	if got := r.Compact(); got != "Fake-IP（2 个中 2 个）" {
+		t.Errorf("Compact = %q", got)
+	}
+	if got := r.Detail(); !strings.Contains(got, "us-sso.nexon.io → 198.18.0.12") {
+		t.Errorf("Detail = %q", got)
+	}
+	if got := r.FakeAdvice(); !strings.Contains(got, "开始加速后") {
+		t.Errorf("FakeAdvice before accelerating = %q", got)
+	}
+	r.Takeover = TakeoverOn
+	if got := r.FakeAdvice(); !strings.Contains(got, "没能接管") {
+		t.Errorf("FakeAdvice while taking over = %q", got)
+	}
+	r.Takeover = TakeoverOff
+	if got := r.FakeAdvice(); !strings.Contains(got, "更新") {
+		t.Errorf("FakeAdvice without takeover = %q", got)
+	}
+	lines := strings.Join(r.Lines(), "\n")
+	if !strings.Contains(lines, "198.18.0.12（") || !strings.Contains(lines, "Fake-IP）") {
+		t.Errorf("Lines do not mark the Fake-IP:\n%s", lines)
+	}
+}
+
+func TestCheckDNSRealAnswersHaveNoFakeAdvice(t *testing.T) {
+	r := CheckDNS(context.Background(), gameQueries, fakeLookup(resolved, timeout), fakeLookup(resolved, timeout))
+	if r.HasFakeIP() || r.FakeAdvice() != "" || r.Detail() != "" {
+		t.Fatalf("real answers reported as Fake-IP: %q %q", r.FakeAdvice(), r.Detail())
+	}
+}

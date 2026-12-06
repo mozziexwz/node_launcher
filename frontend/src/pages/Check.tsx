@@ -75,7 +75,7 @@ export function CheckPage(props: {overview: Overview, check: CheckState}) {
                         </> : pending}
                     </dd>
                     <dt>本机 DNS 解析游戏域名</dt>
-                    <dd className={r ? (r.dns.ok ? 'ok' : 'bad') : ''} title={r ? r.dns.failed.join('\n') : undefined}>
+                    <dd className={r ? (!r.dns.ok ? 'bad' : r.dns.fakeIP ? 'warn' : 'ok') : ''} title={r ? r.dns.failed.join('\n') : undefined}>
                         {r ? <>
                             {r.dns.text}
                             {r.dns.servers.length > 0 && <span className="target">DNS 服务器 {r.dns.servers.join('、')}</span>}
@@ -83,6 +83,8 @@ export function CheckPage(props: {overview: Overview, check: CheckState}) {
                     </dd>
                 </dl>
                 {r && !r.dns.ok && <Banner kind="warn">{r.dns.advice}</Banner>}
+                {r && r.dns.ok && r.dns.fakeAdvice && <Banner kind="warn">{r.dns.fakeAdvice}</Banner>}
+                {r && r.entranceNote && <Banner kind="warn">{r.entranceNote}</Banner>}
             </Card>
         </div>
     )

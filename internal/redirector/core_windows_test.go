@@ -69,6 +69,17 @@ func TestCoreABI(t *testing.T) {
 	default:
 		t.Logf("official core without patch P4: %v", err)
 	}
+	// Patch P6 likewise.
+	switch err := core.SetDNSIntercept(53001, 53002, "*.nexon.com;*.maplestory.com"); {
+	case err == nil:
+		if err := core.SetDNSIntercept(0, 0, ""); err != nil {
+			t.Fatalf("turning the DNS intercept off: %v", err)
+		}
+	case os.Getenv("MSBOOST_CORE_DLL") != "":
+		t.Fatalf("SetDNSIntercept on the patched core: %v", err)
+	default:
+		t.Logf("core without patch P6: %v", err)
+	}
 	if !core.DeleteRule(other) || !core.DeleteRule(ruleID) {
 		t.Fatal("DeleteRule failed")
 	}

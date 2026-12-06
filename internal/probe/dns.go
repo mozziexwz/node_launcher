@@ -9,10 +9,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mozziexwz/node_launcher/internal/dnsx"
 )
 
-// PublicDNS are the resolvers this computer's DNS is compared with. Both
-// answer in mainland China and abroad; either one answering is enough.
+// PublicDNS are the resolvers the advice suggests for the network adapter.
+// The comparison itself asks DNS-over-HTTPS servers (dnsx.DirectTiers): a
+// router that hijacks port 53 answers plain queries to these addresses too.
 var PublicDNS = []string{"223.5.5.5", "119.29.29.29"}
 
 // DNSTimeout bounds the DNS check. A working resolver answers well within it,
@@ -38,12 +41,27 @@ type DNSAnswer struct {
 // OK reports whether the host name was resolved.
 func (a DNSAnswer) OK() bool { return a.Err == "" }
 
-// Text is "54.68.216.33、52.32.102.166（12 ms）" or the failure reason.
+// FakeIP reports whether the answer holds a router's Fake-IP (198.18.x.x).
+func (a DNSAnswer) FakeIP() bool {
+	for _, s := range a.Addrs {
+		if dnsx.IsFakeIP(net.ParseIP(s)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Text is "54.68.216.33、52.32.102.166（12 ms）" or the failure reason; a
+// Fake-IP answer says so.
 func (a DNSAnswer) Text() string {
 	if !a.OK() {
 		return a.Err
 	}
-	return fmt.Sprintf("%s（%s）", strings.Join(a.Addrs, "、"), formatMs(a.Duration))
+	fake := ""
+	if a.FakeIP() {
+		fake = "，Fake-IP"
+	}
+	return fmt.Sprintf("%s（%s%s）", strings.Join(a.Addrs, "、"), formatMs(a.Duration), fake)
 }
 
 // DNSLookup is one host name as resolved by this computer and by PublicDNS.
@@ -57,7 +75,17 @@ type DNSLookup struct {
 type DNSResult struct {
 	Servers []string // this computer's DNS servers, for the texts; may be empty
 	Lookups []DNSLookup
+	// Takeover is whether the launcher answers the game's lookups itself
+	// (TakeoverOn), cannot while accelerating (TakeoverOff), or is not
+	// accelerating (""). It only changes what the texts say about Fake-IPs.
+	Takeover string
 }
+
+// Takeover states of DNSResult.
+const (
+	TakeoverOn  = "on"
+	TakeoverOff = "off"
+)
 
 // CheckDNS resolves every query through both lookups at once, so the whole
 // check takes at most DNSTimeout.
@@ -119,37 +147,18 @@ func SystemLookup(ctx context.Context, host string) ([]string, error) {
 	return lookupIPv4(ctx, net.DefaultResolver, host)
 }
 
-// PublicLookup asks every PublicDNS server at once, bypassing this computer's
-// DNS servers, and returns the first answer.
+// PublicLookup resolves host through public DNS-over-HTTPS servers,
+// bypassing this computer's DNS and any router that hijacks port 53.
 func PublicLookup(ctx context.Context, host string) ([]string, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type answer struct {
-		addrs []string
-		err   error
+	ips, err := dnsx.Direct().LookupIP(ctx, "ip4", host)
+	if err != nil {
+		return nil, err
 	}
-	answers := make(chan answer, len(PublicDNS))
-	for _, server := range PublicDNS {
-		r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, net.JoinHostPort(server, "53"))
-		}}
-		go func() {
-			addrs, err := lookupIPv4(ctx, r, host)
-			answers <- answer{addrs, err}
-		}()
+	out := make([]string, len(ips))
+	for i, ip := range ips {
+		out[i] = ip.String()
 	}
-	var first error
-	for range PublicDNS {
-		a := <-answers
-		if a.err == nil {
-			return a.addrs, nil
-		}
-		if first == nil {
-			first = a.err
-		}
-	}
-	return nil, first
+	return out, nil
 }
 
 func lookupIPv4(ctx context.Context, r *net.Resolver, host string) ([]string, error) {
@@ -178,14 +187,33 @@ func (r DNSResult) Failed() []DNSLookup {
 	return failed
 }
 
-// OK reports whether this computer resolved every host name.
+// OK reports whether this computer resolved every host name. A Fake-IP
+// counts as resolved: see FakeIPs.
 func (r DNSResult) OK() bool { return len(r.Failed()) == 0 }
 
-// Compact is "正常（最慢 35 ms）" or "解析失败（4 个中 3 个）".
+// FakeIPs lists the host names this computer resolved to a Fake-IP.
+func (r DNSResult) FakeIPs() []DNSLookup {
+	var fake []DNSLookup
+	for _, l := range r.Lookups {
+		if l.Local.OK() && l.Local.FakeIP() {
+			fake = append(fake, l)
+		}
+	}
+	return fake
+}
+
+// HasFakeIP reports whether any host name resolved to a Fake-IP.
+func (r DNSResult) HasFakeIP() bool { return len(r.FakeIPs()) > 0 }
+
+// Compact is "正常（最慢 35 ms）", "解析失败（4 个中 3 个）" or
+// "Fake-IP（4 个中 4 个）".
 func (r DNSResult) Compact() string {
 	failed := r.Failed()
 	if len(failed) > 0 {
 		return fmt.Sprintf("解析失败（%d 个中 %d 个）", len(r.Lookups), len(failed))
+	}
+	if fake := r.FakeIPs(); len(fake) > 0 {
+		return fmt.Sprintf("Fake-IP（%d 个中 %d 个）", len(r.Lookups), len(fake))
 	}
 	var slowest time.Duration
 	for _, l := range r.Lookups {
@@ -194,12 +222,18 @@ func (r DNSResult) Compact() string {
 	return fmt.Sprintf("正常（最慢 %s）", formatMs(slowest))
 }
 
-// Detail names the failed host names and says whether PublicDNS resolved
+// Detail names the failed host names and says whether public DNS resolved
 // them: "us-sso.nexon.io 超时、x-csauth.ngs.nexon.com 超时；公共 DNS 能解析".
+// Without failures it names the Fake-IP answers.
 func (r DNSResult) Detail() string {
 	failed := r.Failed()
 	if len(failed) == 0 {
-		return ""
+		fake := r.FakeIPs()
+		items := make([]string, len(fake))
+		for i, l := range fake {
+			items[i] = l.Host + " → " + strings.Join(l.Local.Addrs, "、")
+		}
+		return strings.Join(items, "、")
 	}
 	items := make([]string, len(failed))
 	for i, l := range failed {
@@ -230,6 +264,24 @@ func (r DNSResult) Advice() string {
 		"请把网卡的 DNS 改为 " + strings.Join(PublicDNS, " 和 ") + "，或者重启路由器。"
 }
 
+// FakeAdvice explains a Fake-IP answer, or is "" when there is none.
+func (r DNSResult) FakeAdvice() string {
+	fake := r.FakeIPs()
+	if len(fake) == 0 {
+		return ""
+	}
+	switch r.Takeover {
+	case TakeoverOn:
+		return "加速中本机 DNS 仍把游戏域名解析成 Fake-IP（" + fake[0].Local.Addrs[0] + " 等）：MSBOOST 没能接管这些查询，" +
+			"可能是本机开启了加密 DNS（DoH）。游戏可能会被反作弊强制关闭，请导出诊断包联系客服。"
+	case TakeoverOff:
+		return "本机 DNS 把游戏域名解析成了 Fake-IP（" + fake[0].Local.Addrs[0] + " 等），当前分流组件不支持自动处理，" +
+			"游戏可能会被反作弊强制关闭。请更新 MSBOOST 启动器。"
+	}
+	return "本机 DNS 把游戏域名解析成了 Fake-IP（" + fake[0].Local.Addrs[0] + " 等），通常是路由器上的 Clash / Mihomo 开启了 Fake-IP。" +
+		"开始加速后 MSBOOST 会自动为游戏取得真实地址，无需修改软路由配置；如果加速前已经打开了登录器或游戏，请在开始加速后重新打开。"
+}
+
 // Lines describe every lookup, for the support bundle.
 func (r DNSResult) Lines() []string {
 	servers := "未知"
@@ -241,6 +293,9 @@ func (r DNSResult) Lines() []string {
 		lines = append(lines, fmt.Sprintf("　%s（%s）：本机 %s；公共 DNS %s", l.Host, l.Purpose, l.Local.Text(), l.Public.Text()))
 	}
 	if advice := r.Advice(); advice != "" {
+		lines = append(lines, "　"+advice)
+	}
+	if advice := r.FakeAdvice(); advice != "" {
 		lines = append(lines, "　"+advice)
 	}
 	return lines

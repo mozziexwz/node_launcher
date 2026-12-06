@@ -93,6 +93,59 @@ func TestValidateProcessName(t *testing.T) {
 	}
 }
 
+// The DNS takeover list is the node's 16 official domains, no more.
+func TestDNSDomains(t *testing.T) {
+	g := DefaultMapleStory()
+	if len(g.DNSDomains) != 16 {
+		t.Fatalf("got %d DNS domains, want the node's 16 official ones", len(g.DNSDomains))
+	}
+	for _, d := range g.DNSDomains {
+		if err := ValidateDomainPattern(d); err != nil {
+			t.Error(err)
+		}
+		if !strings.HasPrefix(d, "*.") {
+			t.Errorf("%q should cover the domain and its subdomains", d)
+		}
+	}
+	for _, want := range []string{"*.nexon.com", "*.nexon.io", "*.maplestory.com", "*.beanfun.com", "*.sdo.com"} {
+		if !slices.Contains(g.DNSDomains, want) {
+			t.Errorf("%s missing", want)
+		}
+	}
+	for _, d := range GameDomains() {
+		if !matchesAny(g.DNSDomains, d.Host) {
+			t.Errorf("the check's domain %s is not taken over", d.Host)
+		}
+	}
+	list := g.DNSDomainList()
+	if strings.HasSuffix(list, ";") || !strings.HasPrefix(list, "*.nexon.com;*.nexon.net;") {
+		t.Fatalf("unexpected list %q", list)
+	}
+}
+
+func matchesAny(patterns []string, host string) bool {
+	for _, p := range patterns {
+		suffix := strings.TrimPrefix(p, "*.")
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestValidateDomainPattern(t *testing.T) {
+	for _, ok := range []string{"nexon.com", "*.nexon.com", "x-csauth.ngs.nexon.com"} {
+		if err := ValidateDomainPattern(ok); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "*", "*.", "**", ".", "a.com;b.com", "a.com,b.com", "a .com", "nexon.com."} {
+		if err := ValidateDomainPattern(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
 func TestValidateTestTarget(t *testing.T) {
 	g := DefaultMapleStory()
 	for _, addr := range []string{"10.0.0.1", "127.0.0.1", "035.155.204.207", "::1", "example.com"} {

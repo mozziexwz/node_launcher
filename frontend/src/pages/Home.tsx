@@ -158,6 +158,11 @@ export function Home(props: {
                     本机 DNS 解析不了游戏域名，游戏可能登录不了。
                 </Banner>
             )}
+            {props.check.result && props.check.result.dns.ok && props.check.result.dns.fakeIP && (
+                <Banner kind="warn" action={{label: '详情', onClick: props.goCheck}}>
+                    本机 DNS 把游戏域名解析成了 Fake-IP（软路由 Clash 等），详情见网络检测。
+                </Banner>
+            )}
 
             <section className="lines">
                 <div className="line">
