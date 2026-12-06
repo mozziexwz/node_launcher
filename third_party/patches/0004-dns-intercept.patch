@@ -1,0 +1,607 @@
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -237,6 +237,15 @@
+                         goto ipv6u_send;
+                     }
+ 
++                    // MSBOOST patch P6: game-domain DNS queries go to the local DNS server and
++                    // its replies come back from the original server. Ahead of the link-local
++                    // skip below: the router's DNS server may well be fe80::1.
++                    {
++                        int dns_ic6 = dns_intercept_outbound_v6(packet, packet_len, ipv6_header, udp_header, &addr);
++                        if (dns_ic6 == DNS_IC_DROP) continue;
++                        if (dns_ic6 == DNS_IC_REWRITTEN) goto ipv6u_send;
++                    }
++
+                     if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->DstAddr, dp))
+                     {
+                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
+@@ -357,6 +366,8 @@
+                 }
+                 else
+                 {
++                    if (dns_intercept_inbound_drop(udp_header, TRUE))   // MSBOOST patch P6
++                        continue;
+                     if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                     {
+                         // Snoop IPv6 DNS responses (AAAA records) for the domain cache.
+@@ -580,6 +591,7 @@
+         {
+             if (addr.Outbound)
+             {
++                int dns_ic = DNS_IC_PASS;   // MSBOOST patch P6
+                 if (udp_header->SrcPort == htons(LOCAL_UDP_RELAY_PORT))
+                 {
+                     UINT16 dst_port = ntohs(udp_header->DstPort);
+@@ -611,6 +623,13 @@
+                         continue;
+                     }
+                 }
++                else if ((dns_ic = dns_intercept_outbound_v4(packet, packet_len, ip_header, udp_header, &addr)) != DNS_IC_PASS)
++                {
++                    // MSBOOST patch P6: a game-domain DNS query now goes to the local DNS server,
++                    // or its reply now comes from the original server; checksums and send below.
++                    if (dns_ic == DNS_IC_DROP)
++                        continue;
++                }
+                 else if (is_proxy_udp_endpoint(ip_header->DstAddr, ntohs(udp_header->DstPort)) ||
+                          is_proxy_udp_endpoint(ip_header->SrcAddr, ntohs(udp_header->SrcPort)))
+                 {
+@@ -767,6 +786,8 @@
+             }
+             else
+             {
++                if (dns_intercept_inbound_drop(udp_header, FALSE))   // MSBOOST patch P6
++                    continue;
+                 if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                 {
+                     // Snoop DNS responses to build the IP→hostname cache used by
+@@ -1252,6 +1273,9 @@
+     // DHCP is deliberately excluded at the filter level so those packets never enter
+     // ProxyBridge at all. DHCP is link-local broadcast (0.0.0.0 -> 255.255.255.255) and
+     // #161  DHCPv4: client 68 / server 67     DHCPv6: client 546 / server 547
++    // MSBOOST patch P6 appends a clause for outside packets to the local DNS ports.
++    char dns_ic_clause[128];
++    dns_intercept_filter_clause(dns_ic_clause, sizeof(dns_ic_clause));
+     snprintf(filter, sizeof(filter),
+         "not impostor and ("
+         "(tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
+@@ -1261,9 +1285,9 @@
+         "(ipv6 and udp and not outbound and udp.SrcPort == 53) or "
+         "(ipv6 and tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
+         "(ipv6 and udp and (outbound or loopback or (udp.DstPort == %d or udp.SrcPort == %d)) and "
+-            "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547))",
++            "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547)%s)",
+         g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT,
+-        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT);
++        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT, dns_ic_clause);
+ 
+     // Note: Added 'loopback' to filter to capture localhost (127.x.x.x) traffic
+     // This enables proxying local connections for MITM scenarios
+@@ -1345,6 +1369,16 @@
+ 
+     update_has_active_rules();
+ 
++    // MSBOOST patch P6: flush the Windows DNS cache now that the capture runs, so names
++    // resolved before (Fake-IP answers among them) are asked again: through the intercept
++    // for game domains, and past the port-53 snoop for SendDomainToProxy.
++    BOOL send_domain = FALSE;
++    for (int i = 0; i < g_proxy_config_count && i < MAX_PROXY_CONFIGS; i++)
++        if (g_proxy_configs[i].config_id != 0 && g_proxy_configs[i].send_domain_to_proxy)
++            send_domain = TRUE;
++    if (dns_intercept_active() || send_domain)
++        flush_dns_resolver_cache();
++
+     log_message("ProxyBridge started");
+     log_message("Local relay: localhost:%d", g_local_relay_port);
+     for (int i = 0; i < g_proxy_config_count; i++)
+@@ -1468,6 +1502,7 @@
+     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+ 
+     bridge_stop();  // MSBOOST patch P5
++    dns_intercept_stop();  // MSBOOST patch P6
+     log_message("ProxyBridge stopped");
+ 
+     return TRUE;
+--- a/ProxyBridge.h
++++ b/ProxyBridge.h
+@@ -62,6 +62,14 @@
+ PROXYBRIDGE_API void ProxyBridge_SetLocalhostViaProxy(BOOL enable);
+ // MSBOOST patch P4: loopback TCP ports that rules may proxy while localhost routing is direct.
+ PROXYBRIDGE_API void ProxyBridge_SetLocalhostProxyPorts(const UINT16 *ports, UINT32 count);
++// MSBOOST patch P6: redirect outbound UDP/53 queries whose name matches `domains`
++// (semicolon-separated patterns, "*.nexon.com" also matches "nexon.com") to the
++// launcher's local DNS server on local_port_v4 / local_port_v6, and make its
++// replies come from the original DNS server. Port 0 turns a family off; no
++// ports or no domains turn the intercept off. Set the ports before
++// ProxyBridge_Start (its filter drops outside packets to them); while running
++// only the domain list may change, and turning the intercept off always works.
++PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 local_port_v6, const char* domains);
+ PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback);
+ PROXYBRIDGE_API void ProxyBridge_SetConnectionCallback(ConnectionCallback callback);
+ PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -40,7 +40,7 @@
+ #define CONNECTION_HASH_SIZE 4096
+ #define SOCKS5_BUFFER_SIZE 1024
+ #define HTTP_BUFFER_SIZE 1024
+-#define FILTER_BUFFER_SIZE 1024
++#define FILTER_BUFFER_SIZE 2048  // MSBOOST patch P6: room for the DNS intercept clause
+ #define LOG_BUFFER_SIZE 1024
+ #define MAX_LIST_SIZE 65536  // max byte length for semicolon-delimited host/port/process lists
+ 
+@@ -396,6 +396,18 @@
+ void handoff_relay_closed_v4(BOOL tracked, UINT32 peer, UINT16 port, UINT32 orig_dest);
+ void handoff_relay_closed_v6(BOOL tracked, const struct in6_addr *peer, UINT16 port, const UINT8 orig_dest6[16]);
+ 
++// ---- pb_dns_intercept.c (MSBOOST patch P6: game-domain DNS takeover) ----
++#define DNS_IC_PASS      0   // not a packet of the intercept: process it as usual
++#define DNS_IC_REWRITTEN 1   // rewritten: recompute checksums and send
++#define DNS_IC_DROP      2
++extern volatile LONG g_dns_ic_port4, g_dns_ic_port6;
++BOOL dns_intercept_active(void);
++void dns_intercept_filter_clause(char *buf, size_t size);
++int  dns_intercept_outbound_v4(void *packet, UINT packet_len, PWINDIVERT_IPHDR ip, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr);
++int  dns_intercept_outbound_v6(void *packet, UINT packet_len, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr);
++BOOL dns_intercept_inbound_drop(const WINDIVERT_UDPHDR *udp, BOOL is_ipv6);
++void dns_intercept_stop(void);
++
+ // ---- ProxyBridge.c ----
+ DWORD WINAPI packet_processor(LPVOID arg);
+ DWORD WINAPI cleanup_worker(LPVOID arg);
+--- a/pb_dns.c
++++ b/pb_dns.c
+@@ -10,6 +10,21 @@
+     memset(g_dns_cache_v6, 0, sizeof(g_dns_cache_v6));
+ }
+ 
++// MSBOOST patch P6: a Fake-IP answer (Clash/Mihomo 198.18.0.0/15, fc00::/7) keeps its name
++// for a day. The soft router keeps such an address bound to one name for a long time, and
++// a connection opened after the usual 5 minutes would otherwise reach the proxy without
++// its domain - useless to the proxy, since the address exists only on the router.
++#define DNS_FAKE_IP_TTL_MS 86400000ULL
++static ULONGLONG dns_snoop_ttl(UINT32 ip)
++{
++    const UINT8 *b = (const UINT8 *)&ip;   // network byte order
++    return (b[0] == 198 && (b[1] & 0xFE) == 18) ? DNS_FAKE_IP_TTL_MS : DNS_CACHE_TTL_MS;
++}
++static ULONGLONG dns_snoop_ttl_v6(const UINT8 ip6[16])
++{
++    return (ip6[0] & 0xFE) == 0xFC ? DNS_FAKE_IP_TTL_MS : DNS_CACHE_TTL_MS;
++}
++
+ UINT32 dns_bucket(UINT32 ip)
+ {
+     return (ip * 2654435761u) >> (32 - 10);  // Knuth multiplicative hash 1024 buckets
+@@ -28,7 +43,7 @@
+         if (e->ip == ip)
+         {
+             strncpy_s(e->domain, sizeof(e->domain), domain, _TRUNCATE);
+-            e->expire_tick = now + DNS_CACHE_TTL_MS;
++            e->expire_tick = now + dns_snoop_ttl(ip);
+             ReleaseSRWLockExclusive(&g_dns_cache_lock);
+             return;
+         }
+@@ -38,7 +53,7 @@
+     if (ne)
+     {
+         ne->ip         = ip;
+-        ne->expire_tick = now + DNS_CACHE_TTL_MS;
++        ne->expire_tick = now + dns_snoop_ttl(ip);
+         strncpy_s(ne->domain, sizeof(ne->domain), domain, _TRUNCATE);
+         ne->next           = g_dns_cache[bucket];
+         g_dns_cache[bucket] = ne;
+@@ -90,7 +105,7 @@
+         if (memcmp(e->ip6, ip6, 16) == 0)
+         {
+             strncpy_s(e->domain, sizeof(e->domain), domain, _TRUNCATE);
+-            e->expire_tick = now + DNS_CACHE_TTL_MS;
++            e->expire_tick = now + dns_snoop_ttl_v6(ip6);
+             ReleaseSRWLockExclusive(&g_dns_cache_lock);
+             return;
+         }
+@@ -100,7 +115,7 @@
+     if (ne)
+     {
+         memcpy(ne->ip6, ip6, 16);
+-        ne->expire_tick = now + DNS_CACHE_TTL_MS;
++        ne->expire_tick = now + dns_snoop_ttl_v6(ip6);
+         strncpy_s(ne->domain, sizeof(ne->domain), domain, _TRUNCATE);
+         ne->next = g_dns_cache_v6[bucket];
+         g_dns_cache_v6[bucket] = ne;
+--- /dev/null
++++ b/pb_dns_intercept.c
+@@ -0,0 +1,392 @@
++#include "pb_internal.h"
++
++// MSBOOST patch P6: transparent DNS takeover for game domains.
++//
++// Behind a soft router in Fake-IP mode (Clash, Mihomo) the router's DNS answers
++// game domains with 198.18.x.x, and the game's anti-cheat closes the game when
++// it sees such an address. While accelerating, an outbound UDP/53 query whose
++// name is on the launcher's list is redirected to the launcher's local DNS
++// server instead (the same rewrite the UDP relay uses: change the port, swap the
++// addresses and inject inbound; loopback stays outbound). The server's replies
++// are rewritten back to come from the original DNS server, so the asking program
++// sees an ordinary answer with real addresses. Every other DNS packet passes
++// untouched.
++//
++// The packet hooks run on the single capture thread (NUM_PACKET_THREADS == 1),
++// which is the only user of the session table while running; Stop clears it
++// after that thread has ended.
++
++volatile LONG g_dns_ic_port4 = 0;
++volatile LONG g_dns_ic_port6 = 0;
++
++// Ports the running WinDivert filter covers (for dropping outside packets).
++static UINT16 g_dns_ic_filter_port4 = 0;
++static UINT16 g_dns_ic_filter_port6 = 0;
++
++#define DNS_IC_MAX_PATTERNS 64
++#define DNS_IC_PATTERN_LEN  128
++static SRWLOCK g_dns_ic_lock = SRWLOCK_INIT;   // guards the pattern list
++static char g_dns_ic_patterns[DNS_IC_MAX_PATTERNS][DNS_IC_PATTERN_LEN];
++static int  g_dns_ic_pattern_count = 0;
++
++// One redirected query, keyed by (family, client port, DNS ID), until its reply
++// comes back or DNS_IC_TTL_MS passes.
++#define DNS_IC_SLOTS  512      // power of two
++#define DNS_IC_PROBE  16
++#define DNS_IC_TTL_MS 15000
++typedef struct {
++    ULONGLONG expire;          // 0 = free
++    BOOL   is_ipv6;
++    UINT16 client_port;
++    UINT16 id;
++    UINT32 client4, server4;   // network byte order
++    UINT8  client6[16], server6[16];
++} DNS_IC_SESSION;
++static DNS_IC_SESSION g_dns_ic_sessions[DNS_IC_SLOTS];
++
++static volatile LONG g_dns_ic_matched4 = 0, g_dns_ic_matched6 = 0, g_dns_ic_restored = 0;
++static volatile LONG g_dns_ic_self = 0, g_dns_ic_orphan = 0, g_dns_ic_external = 0, g_dns_ic_evicted = 0;
++
++static const UINT8 dns_ic_lb6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
++
++// ---- configuration ----
++
++static BOOL dns_ic_pattern_ok(const char *p)
++{
++    // A pattern of only '*' would take over every name.
++    for (const char *c = p; *c; c++)
++        if (*c != '*' && *c != '.')
++            return TRUE;
++    return FALSE;
++}
++
++PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 local_port_v6, const char *domains)
++{
++    char parsed[DNS_IC_MAX_PATTERNS][DNS_IC_PATTERN_LEN];
++    int n = 0;
++    const char *s = domains ? domains : "";
++    while (*s && n < DNS_IC_MAX_PATTERNS)
++    {
++        while (*s == ';' || *s == ',' || *s == ' ' || *s == '\t') s++;
++        const char *start = s;
++        while (*s && *s != ';' && *s != ',') s++;
++        const char *end = s;
++        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
++        size_t len = (size_t)(end - start);
++        if (len == 0) continue;
++        if (len >= DNS_IC_PATTERN_LEN)
++        {
++            log_message("DNS intercept: pattern too long, skipped (%.40s...)", start);
++            continue;
++        }
++        memcpy(parsed[n], start, len);
++        parsed[n][len] = '\0';
++        if (parsed[n][len - 1] == '.') parsed[n][len - 1] = '\0';   // "example.com." -> "example.com"
++        if (!dns_ic_pattern_ok(parsed[n]))
++        {
++            log_message("DNS intercept: pattern \"%s\" would match every name, skipped", parsed[n]);
++            continue;
++        }
++        n++;
++    }
++    if (n == 0)
++        local_port_v4 = local_port_v6 = 0;
++
++    if (running && ((local_port_v4 != 0 && local_port_v4 != g_dns_ic_filter_port4) ||
++                    (local_port_v6 != 0 && local_port_v6 != g_dns_ic_filter_port6)))
++    {
++        log_message("DNS intercept: ports can change only while stopped (running with %u/%u, asked %u/%u)",
++                    g_dns_ic_filter_port4, g_dns_ic_filter_port6, local_port_v4, local_port_v6);
++        return FALSE;
++    }
++
++    AcquireSRWLockExclusive(&g_dns_ic_lock);
++    for (int i = 0; i < n; i++)
++        memcpy(g_dns_ic_patterns[i], parsed[i], DNS_IC_PATTERN_LEN);
++    g_dns_ic_pattern_count = n;
++    InterlockedExchange(&g_dns_ic_port4, local_port_v4);
++    InterlockedExchange(&g_dns_ic_port6, local_port_v6);
++    ReleaseSRWLockExclusive(&g_dns_ic_lock);
++
++    if (local_port_v4 == 0 && local_port_v6 == 0)
++        log_message("DNS intercept: off");
++    else
++        log_message("DNS intercept: %d domain pattern(s) to local DNS port %u (IPv4) / %u (IPv6)",
++                    n, local_port_v4, local_port_v6);
++    return TRUE;
++}
++
++BOOL dns_intercept_active(void)
++{
++    return g_dns_ic_port4 != 0 || g_dns_ic_port6 != 0;
++}
++
++// Adds the clause that captures outside packets sent straight to the local DNS
++// ports, so they can be dropped: the launcher must not become an open resolver
++// for the LAN. Called by Start while building the filter.
++void dns_intercept_filter_clause(char *buf, size_t size)
++{
++    g_dns_ic_filter_port4 = (UINT16)g_dns_ic_port4;
++    g_dns_ic_filter_port6 = (UINT16)g_dns_ic_port6;
++    buf[0] = '\0';
++    if (g_dns_ic_filter_port4 && g_dns_ic_filter_port6)
++        snprintf(buf, size, " or (udp and not outbound and (udp.DstPort == %u or udp.DstPort == %u))",
++                 g_dns_ic_filter_port4, g_dns_ic_filter_port6);
++    else if (g_dns_ic_filter_port4 || g_dns_ic_filter_port6)
++        snprintf(buf, size, " or (udp and not outbound and udp.DstPort == %u)",
++                 g_dns_ic_filter_port4 ? g_dns_ic_filter_port4 : g_dns_ic_filter_port6);
++}
++
++// ---- sessions ----
++
++static UINT32 dns_ic_hash(BOOL is_ipv6, UINT16 port, UINT16 id)
++{
++    UINT32 h = ((UINT32)port << 16 | id) * 2654435761u;
++    return ((h >> 20) ^ (is_ipv6 ? 0x155u : 0)) & (DNS_IC_SLOTS - 1);
++}
++
++static void dns_ic_store(BOOL is_ipv6, UINT16 port, UINT16 id, const void *client, const void *server)
++{
++    ULONGLONG now = GetTickCount64();
++    UINT32 h = dns_ic_hash(is_ipv6, port, id);
++    DNS_IC_SESSION *slot = NULL, *oldest = NULL;
++    for (int i = 0; i < DNS_IC_PROBE; i++)
++    {
++        DNS_IC_SESSION *s = &g_dns_ic_sessions[(h + i) & (DNS_IC_SLOTS - 1)];
++        BOOL live = s->expire > now;
++        if (live && s->is_ipv6 == is_ipv6 && s->client_port == port && s->id == id) { slot = s; break; }   // retransmission
++        if (!live && slot == NULL) slot = s;
++        if (live && (oldest == NULL || s->expire < oldest->expire)) oldest = s;
++    }
++    if (slot == NULL)
++    {
++        slot = oldest;
++        InterlockedIncrement(&g_dns_ic_evicted);
++    }
++    slot->expire = now + DNS_IC_TTL_MS;
++    slot->is_ipv6 = is_ipv6;
++    slot->client_port = port;
++    slot->id = id;
++    if (is_ipv6)
++    {
++        memcpy(slot->client6, client, 16);
++        memcpy(slot->server6, server, 16);
++    }
++    else
++    {
++        memcpy(&slot->client4, client, 4);
++        memcpy(&slot->server4, server, 4);
++    }
++}
++
++// Finds and frees the session; a repeated reply to the same query finds none.
++static BOOL dns_ic_take(BOOL is_ipv6, UINT16 port, UINT16 id, DNS_IC_SESSION *out)
++{
++    ULONGLONG now = GetTickCount64();
++    UINT32 h = dns_ic_hash(is_ipv6, port, id);
++    for (int i = 0; i < DNS_IC_PROBE; i++)
++    {
++        DNS_IC_SESSION *s = &g_dns_ic_sessions[(h + i) & (DNS_IC_SLOTS - 1)];
++        if (s->expire > now && s->is_ipv6 == is_ipv6 && s->client_port == port && s->id == id)
++        {
++            *out = *s;
++            s->expire = 0;
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++// ---- packet hooks ----
++
++// UDP payload of the packet, or NULL when the UDP length does not fit the packet.
++static const UINT8 *dns_ic_payload(const void *packet, UINT packet_len, const WINDIVERT_UDPHDR *udp, int *len)
++{
++    const UINT8 *payload = (const UINT8 *)udp + sizeof(WINDIVERT_UDPHDR);
++    const UINT8 *end = (const UINT8 *)packet + packet_len;
++    int ulen = (int)ntohs(udp->Length) - (int)sizeof(WINDIVERT_UDPHDR);
++    if (payload > end || ulen < 12 || ulen > (int)(end - payload))
++        return NULL;
++    *len = ulen;
++    return payload;
++}
++
++// Name of the first question of a standard query (QR=0, OPCODE=0).
++static BOOL dns_ic_query_name(const UINT8 *p, int len, char *out, int out_size)
++{
++    UINT16 flags = ((UINT16)p[2] << 8) | p[3];
++    if (flags & 0x8000) return FALSE;                  // a response
++    if (((flags >> 11) & 0x0F) != 0) return FALSE;     // not a standard query
++    if ((((UINT16)p[4] << 8) | p[5]) < 1) return FALSE;
++    int off = 12;
++    if (!dns_parse_name(p, len, &off, out, out_size)) return FALSE;
++    return off + 4 <= len && out[0] != '\0';
++}
++
++static BOOL dns_ic_listed(const char *name)
++{
++    BOOL hit = FALSE;
++    AcquireSRWLockShared(&g_dns_ic_lock);
++    for (int i = 0; i < g_dns_ic_pattern_count && !hit; i++)
++        hit = match_domain_pattern(g_dns_ic_patterns[i], name);
++    ReleaseSRWLockShared(&g_dns_ic_lock);
++    return hit;
++}
++
++static void dns_ic_log_match(const char *name, DWORD pid, BOOL is_ipv6)
++{
++    LONG n = is_ipv6 ? InterlockedIncrement(&g_dns_ic_matched6) : InterlockedIncrement(&g_dns_ic_matched4);
++    if (n <= 3)
++        log_message("DNS intercept: %s query for %s (pid %lu) -> local DNS", is_ipv6 ? "IPv6" : "IPv4", name, pid);
++}
++
++// A query the launcher itself sends to the original DNS server (its last-resort
++// forward) must pass, or it would loop back to the launcher. The PID cache is
++// skipped: the forward's fresh port may have belonged to another program a
++// moment ago.
++static BOOL dns_ic_from_self_v4(UINT32 src_ip, UINT16 src_port, DWORD *pid)
++{
++    remove_cached_pid(src_ip, src_port, TRUE);
++    *pid = get_process_id_from_udp_connection(src_ip, src_port);
++    return *pid != 0 && *pid == g_current_process_id;
++}
++
++int dns_intercept_outbound_v4(void *packet, UINT packet_len, PWINDIVERT_IPHDR ip, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr)
++{
++    UINT16 port = (UINT16)g_dns_ic_port4;
++    if (port == 0) return DNS_IC_PASS;
++    UINT16 sp = ntohs(udp->SrcPort), dp = ntohs(udp->DstPort);
++
++    if (sp == port)
++    {
++        // The local DNS server's reply: make it come from the original server.
++        int len = 0;
++        const UINT8 *payload = dns_ic_payload(packet, packet_len, udp, &len);
++        DNS_IC_SESSION s;
++        if (payload == NULL || !dns_ic_take(FALSE, dp, (UINT16)(payload[0] << 8 | payload[1]), &s))
++        {
++            if (InterlockedIncrement(&g_dns_ic_orphan) <= 3)
++                log_message("DNS intercept: reply to port %u has no query, dropped", dp);
++            return DNS_IC_DROP;
++        }
++        // The re-injected reply never reaches the inbound port-53 snoop, so record
++        // the names here: SendDomainToProxy keeps working.
++        snoop_dns_response(payload, len);
++        ip->SrcAddr = s.server4;
++        ip->DstAddr = s.client4;
++        udp->SrcPort = htons(53);
++        if (((ntohl(s.client4) >> 24) & 0xFF) != 127)
++            addr->Outbound = FALSE;
++        InterlockedIncrement(&g_dns_ic_restored);
++        return DNS_IC_REWRITTEN;
++    }
++
++    if (dp != 53) return DNS_IC_PASS;
++    int len = 0;
++    const UINT8 *payload = dns_ic_payload(packet, packet_len, udp, &len);
++    char name[256];
++    if (payload == NULL || !dns_ic_query_name(payload, len, name, sizeof(name)) || !dns_ic_listed(name))
++        return DNS_IC_PASS;
++    DWORD pid = 0;
++    if (dns_ic_from_self_v4(ip->SrcAddr, sp, &pid))
++    {
++        InterlockedIncrement(&g_dns_ic_self);
++        return DNS_IC_PASS;
++    }
++    dns_ic_store(FALSE, sp, (UINT16)(payload[0] << 8 | payload[1]), &ip->SrcAddr, &ip->DstAddr);
++    dns_ic_log_match(name, pid, FALSE);
++
++    udp->DstPort = htons(port);
++    if (((ntohl(ip->SrcAddr) >> 24) & 0xFF) == 127)
++    {
++        ip->DstAddr = htonl(INADDR_LOOPBACK);          // loopback: stay outbound
++    }
++    else
++    {
++        UINT32 tmp = ip->DstAddr;
++        ip->DstAddr = ip->SrcAddr;
++        ip->SrcAddr = tmp;
++        addr->Outbound = FALSE;
++    }
++    return DNS_IC_REWRITTEN;
++}
++
++int dns_intercept_outbound_v6(void *packet, UINT packet_len, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr)
++{
++    UINT16 port = (UINT16)g_dns_ic_port6;
++    if (port == 0) return DNS_IC_PASS;
++    UINT16 sp = ntohs(udp->SrcPort), dp = ntohs(udp->DstPort);
++
++    if (sp == port)
++    {
++        int len = 0;
++        const UINT8 *payload = dns_ic_payload(packet, packet_len, udp, &len);
++        DNS_IC_SESSION s;
++        if (payload == NULL || !dns_ic_take(TRUE, dp, (UINT16)(payload[0] << 8 | payload[1]), &s))
++        {
++            if (InterlockedIncrement(&g_dns_ic_orphan) <= 3)
++                log_message("DNS intercept: IPv6 reply to port %u has no query, dropped", dp);
++            return DNS_IC_DROP;
++        }
++        snoop_dns_response(payload, len);
++        memcpy(ip6->SrcAddr, s.server6, 16);
++        memcpy(ip6->DstAddr, s.client6, 16);
++        udp->SrcPort = htons(53);
++        if (memcmp(s.client6, dns_ic_lb6, 16) != 0)
++            addr->Outbound = FALSE;
++        InterlockedIncrement(&g_dns_ic_restored);
++        return DNS_IC_REWRITTEN;
++    }
++
++    // Multicast (mDNS/LLMNR) is never a query to a DNS server. A link-local
++    // unicast server (fe80::1 from the router's RDNSS) is, so it is not skipped.
++    if (dp != 53 || ((const UINT8 *)ip6->DstAddr)[0] == 0xFF) return DNS_IC_PASS;
++    int len = 0;
++    const UINT8 *payload = dns_ic_payload(packet, packet_len, udp, &len);
++    char name[256];
++    if (payload == NULL || !dns_ic_query_name(payload, len, name, sizeof(name)) || !dns_ic_listed(name))
++        return DNS_IC_PASS;
++    DWORD pid = get_process_id_from_udp_connection_v6((const UINT8 *)ip6->SrcAddr, sp);   // not cached
++    if (pid != 0 && pid == g_current_process_id)
++    {
++        InterlockedIncrement(&g_dns_ic_self);
++        return DNS_IC_PASS;
++    }
++    dns_ic_store(TRUE, sp, (UINT16)(payload[0] << 8 | payload[1]), ip6->SrcAddr, ip6->DstAddr);
++    dns_ic_log_match(name, pid, TRUE);
++
++    udp->DstPort = htons(port);
++    BOOL both_lb = memcmp(ip6->SrcAddr, dns_ic_lb6, 16) == 0 && memcmp(ip6->DstAddr, dns_ic_lb6, 16) == 0;
++    if (!both_lb)
++    {
++        UINT32 tmp[4];
++        memcpy(tmp, ip6->DstAddr, 16);
++        memcpy(ip6->DstAddr, ip6->SrcAddr, 16);
++        memcpy(ip6->SrcAddr, tmp, 16);
++        addr->Outbound = FALSE;
++    }
++    return DNS_IC_REWRITTEN;
++}
++
++// TRUE for a packet from outside sent straight to a local DNS port: drop it.
++BOOL dns_intercept_inbound_drop(const WINDIVERT_UDPHDR *udp, BOOL is_ipv6)
++{
++    UINT16 port = (UINT16)(is_ipv6 ? g_dns_ic_port6 : g_dns_ic_port4);
++    if (port == 0 || ntohs(udp->DstPort) != port) return FALSE;
++    if (InterlockedIncrement(&g_dns_ic_external) <= 3)
++        log_message("DNS intercept: dropped an outside packet to the local DNS port %u", port);
++    return TRUE;
++}
++
++// Stop: one summary line, then a clean table for the next start.
++void dns_intercept_stop(void)
++{
++    if (g_dns_ic_matched4 || g_dns_ic_matched6 || g_dns_ic_restored || g_dns_ic_orphan || g_dns_ic_external || g_dns_ic_self)
++        log_message("DNS intercept summary: %ld matched (IPv4 %ld, IPv6 %ld), %ld replies restored, %ld without query, %ld own forwards passed, %ld outside dropped, %ld evicted",
++                    (long)(g_dns_ic_matched4 + g_dns_ic_matched6), (long)g_dns_ic_matched4, (long)g_dns_ic_matched6,
++                    (long)g_dns_ic_restored, (long)g_dns_ic_orphan, (long)g_dns_ic_self, (long)g_dns_ic_external, (long)g_dns_ic_evicted);
++    memset(g_dns_ic_sessions, 0, sizeof(g_dns_ic_sessions));
++    g_dns_ic_matched4 = g_dns_ic_matched6 = g_dns_ic_restored = 0;
++    g_dns_ic_self = g_dns_ic_orphan = g_dns_ic_external = g_dns_ic_evicted = 0;
++    g_dns_ic_filter_port4 = g_dns_ic_filter_port6 = 0;
++}
