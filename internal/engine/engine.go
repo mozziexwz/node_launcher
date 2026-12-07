@@ -14,6 +14,8 @@ import (
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	"github.com/enfein/mieru/v3/pkg/protocol"
 	"github.com/enfein/mieru/v3/pkg/socks5"
+
+	"github.com/mozziexwz/node_launcher/internal/dnsx"
 )
 
 // Engine is a running embedded mieru client with its local SOCKS5 endpoint.
@@ -58,8 +60,10 @@ func Start(cfg *Config, listenPort int) (*Engine, error) {
 		return nil, err
 	}
 
+	// The entrance is resolved around a router's Fake-IP DNS; the SOCKS5
+	// server keeps the plain resolver (proxied names go to the node).
 	resolver := &net.Resolver{}
-	mux, err := appctlcommon.NewClientMuxFromProfile(cfg.Profile, nil, nil, resolver, nil)
+	mux, err := appctlcommon.NewClientMuxFromProfile(cfg.Profile, nil, nil, dnsx.Entrance, nil)
 	if err != nil {
 		return nil, fmt.Errorf("MSBOOST 核心启动失败：%w", err)
 	}

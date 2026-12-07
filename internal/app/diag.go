@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mozziexwz/node_launcher/internal/dnsx"
 	"github.com/mozziexwz/node_launcher/internal/engine"
 	"github.com/mozziexwz/node_launcher/internal/logx"
 	"github.com/mozziexwz/node_launcher/internal/probe"
@@ -43,6 +44,8 @@ type connStats struct {
 	requests, byName, byIPv4, byIPv6          int // node requests
 	unanswered, unrecognized                  int
 	unloggedDecisions, unloggedRequests       int
+	fakeIPTargets                             int // decisions and requests aimed at a Fake-IP
+	tunnelDoH                                 int // the launcher's own DoH requests through the node
 }
 
 type connDiag struct {
@@ -55,6 +58,7 @@ type connDiag struct {
 	proxies   map[int]string  // local proxy port -> what it stands for
 	decisions map[string]bool
 	targets   map[string]bool
+	quietFake map[string]bool // Fake-IPs other programs connected to, which raise no warning
 	decLines  int
 	reqLines  int
 	stats     connStats
@@ -68,6 +72,7 @@ func newConnDiag(log *logx.Logger) *connDiag {
 		proxies:   map[int]string{},
 		decisions: map[string]bool{},
 		targets:   map[string]bool{},
+		quietFake: map[string]bool{},
 	}
 }
 
@@ -133,6 +138,17 @@ func (d *connDiag) decision(ev ConnEvent) {
 	if v6 {
 		d.stats.ipv6Targets++
 	}
+	// Only the official game's Fake-IPs are a warning sign. Private servers
+	// and addons (Discord, Steam) are left to the router on purpose, and
+	// Nexon's anti-cheat does not watch them.
+	fake := ip != nil && dnsx.IsFakeIP(ip)
+	if fake && !profiles.IsOfficialProcess(ev.Process) {
+		d.quietFake[ip.String()] = true
+		fake = false
+	}
+	if fake {
+		d.stats.fakeIPTargets++
+	}
 	if d.decLines >= maxDecisionLines {
 		d.stats.unloggedDecisions++
 		return
@@ -145,8 +161,17 @@ func (d *connDiag) decision(ev ConnEvent) {
 	if v6 {
 		proto += " IPv6"
 	}
-	d.log.Printf(logx.Conn, "%s → %s %s，%s", ev.Process,
-		net.JoinHostPort(ev.DestIP, strconv.Itoa(int(ev.Port))), proto, verdict)
+	d.log.Printf(logx.Conn, "%s → %s %s，%s%s", ev.Process,
+		net.JoinHostPort(ev.DestIP, strconv.Itoa(int(ev.Port))), proto, verdict, fakeNote(fake))
+}
+
+// fakeNote marks an official game target that is a soft router's Fake-IP:
+// its domain was not taken over, so the game may have seen the Fake-IP too.
+func fakeNote(fake bool) string {
+	if fake {
+		return "（Fake-IP，域名可能不在 DNS 接管名单内）"
+	}
+	return ""
 }
 
 // request records a connection the node was asked for.
@@ -157,6 +182,10 @@ func (d *connDiag) request(r engine.Request) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
+		return
+	}
+	if !r.Domain && dnsx.IsTunnelEndpoint(r.Host, r.Port) {
+		d.stats.tunnelDoH++ // the DNS takeover's DoH, not the game
 		return
 	}
 	if r.Command == "" {
@@ -174,6 +203,16 @@ func (d *connDiag) request(r engine.Request) {
 	default:
 		d.stats.byIPv4++
 		kind = "IPv4 地址，未拿到域名"
+	}
+	// A request names no program: a Fake-IP that only other programs connected
+	// to (say Discord, with an address it looked up before acceleration) is
+	// left out, as in decision.
+	fake := false
+	if ip := net.ParseIP(r.Host); !r.Domain && dnsx.IsFakeIP(ip) {
+		fake = !d.quietFake[ip.String()]
+	}
+	if fake {
+		d.stats.fakeIPTargets++
 	}
 	unanswered := r.Up > 0 && r.Down == 0
 	if unanswered {
@@ -199,8 +238,8 @@ func (d *connDiag) request(r engine.Request) {
 	case r.Up == 0 && r.Down == 0:
 		note = "，没有传输数据"
 	}
-	d.log.Printf(logx.Conn, "经节点 %s（%s）：上行 %s，下行 %s，用时 %s%s",
-		r.Target(), kind, FormatBytes(r.Up), FormatBytes(r.Down), formatElapsed(r.Elapsed), note)
+	d.log.Printf(logx.Conn, "经节点 %s（%s）：上行 %s，下行 %s，用时 %s%s%s",
+		r.Target(), kind, FormatBytes(r.Up), FormatBytes(r.Down), formatElapsed(r.Elapsed), note, fakeNote(fake))
 }
 
 // finish writes the session summary; later records are ignored.
@@ -220,6 +259,12 @@ func (d *connDiag) finish() {
 	}
 	if s.unrecognized > 0 {
 		d.log.Printf(logx.Conn, "%d 条连接没有完成 SOCKS5 握手", s.unrecognized)
+	}
+	if s.fakeIPTargets > 0 {
+		d.log.Printf(logx.Conn, "%d 个目标是软路由的 Fake-IP（198.18.x.x 等）：这些域名不在 DNS 接管名单内，游戏可能被反作弊关闭，请导出诊断包联系客服", s.fakeIPTargets)
+	}
+	if s.tunnelDoH > 0 {
+		d.log.Printf(logx.Conn, "另有 %d 条是启动器经节点发出的 DoH 查询（游戏域名 DNS 接管的备用线路），未计入上面的统计", s.tunnelDoH)
 	}
 }
 

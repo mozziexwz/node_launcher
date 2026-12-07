@@ -1068,6 +1068,10 @@ main { min-width: 0; }
   <p>它们的“系统代理”开着时，「加速」页会像上图一样显示 <b>“已接管系统代理 127.0.0.1:10808：游戏发往它的请求改由 MSBOOST 发出”</b>（地址以你的代理软件为准）。这是正常的：游戏的请求改由 MSBOOST 节点发出，其他软件仍照常用它们的代理；加速中开关代理软件，几秒内会自动跟上。</p>
   <p>代理软件的 <b>TUN 模式（虚拟网卡）</b>建议在加速时关掉，否则游戏流量可能被代理两次。</p>
 
+  <h3>家里用 Clash / OpenClash 软路由？</h3>
+  <p>软路由开着 <b>Fake-IP 模式</b>时，游戏域名会被解析成 <code>198.18.x.x</code> 这样的假地址，Nexon 反作弊看到它会直接关掉游戏。加速期间，启动器会自己解析 Nexon 和各地区 MapleStory 官服的域名（用加密 DNS 拿到真实地址），<b>不需要再在软路由里添加 fake-ip-filter</b>；其他网站和软件的解析不受影响，仍由软路由处理。入口是域名的节点配置，启动器也会自动解析出真实地址。</p>
+  <p>如果网络检测提示“加速中本机 DNS 仍把游戏域名解析成 Fake-IP”，可能是这台电脑开启了加密 DNS（DoH），请关掉后重新开始加速；仍然不行的话，导出诊断包联系客服。</p>
+
   <h3><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 3-4 4 4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>连接方式：TCP 还是 UDP</h3>
   <p>启动器 v1.2.0 起，配置支持 UDP 时，「加速」页“节点配置”一行的右边会多出 <span class="ui">TCP</span> / <span class="ui">UDP</span> 切换，「节点配置」页也会在入口后面标出“支持 UDP”。只支持 TCP 的配置不显示切换，用法不变。</p>
   <ul>
@@ -1237,6 +1241,10 @@ main { min-width: 0; }
   <details>
     <summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>提示“本机没有可用的 IPv6 网络”</summary>
     <div class="ans"><p>当前配置的中转入口是 IPv6 地址，而这台电脑没有能用的 IPv6 网络，所以连不上中转。换用入口是 IPv4 的线路，或者在路由器和电脑上开启 IPv6 后重试（见<a href="#check">第 5 节</a>）。</p></div>
+  </details>
+  <details>
+    <summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>用 Clash 软路由时游戏闪退，或者入口地址显示 198.18.x.x</summary>
+    <div class="ans"><p>这是软路由的 Fake-IP 模式造成的。启动器在加速时会自动接管游戏域名的解析（见<a href="#boost">第 4 节</a>），请确认是<b>先开始加速、再打开游戏</b>的。仍然闪退的话，看「网络检测」页“本机 DNS 解析游戏域名”一行的结果，并在「日志」页导出诊断包联系客服。</p></div>
   </details>
   <details>
     <summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>加速后延迟还是高</summary>

@@ -49,9 +49,9 @@ var exportNames = []string{
 	"SetConnectionCallback", "SetTrafficLoggingEnabled", "Start", "Stop",
 }
 
-// optionalExports exist only in our patched build (patch P4); the official
-// DLL lacks them.
-var optionalExports = []string{"SetLocalhostProxyPorts"}
+// optionalExports exist only in our patched build (patches P4 and P6); the
+// official DLL and older builds lack them.
+var optionalExports = []string{"SetLocalhostProxyPorts", "SetDNSIntercept"}
 
 // Core is a loaded ProxyBridgeCore.dll. The engine keeps global state, so
 // only one Core should be used per process. Never unload it while worker
@@ -205,6 +205,30 @@ func (c *Core) SetLocalhostProxyPorts(ports []uint16) error {
 	copy(buf, ports)
 	c.call("SetLocalhostProxyPorts", uintptr(unsafe.Pointer(&buf[0])), uintptr(len(ports)))
 	runtime.KeepAlive(buf)
+	return nil
+}
+
+// ErrNoDNSIntercept means the DLL lacks patch P6.
+var ErrNoDNSIntercept = errors.New("分流核心不支持接管游戏域名的 DNS 解析")
+
+// SetDNSIntercept sends outbound DNS queries for the listed domains
+// (semicolon-separated patterns) to the local DNS server on port4/port6
+// (patch P6). Port 0 turns a family off; SetDNSIntercept(0, 0, "") turns the
+// intercept off. Set the ports before Start; while running only the domains
+// may change.
+func (c *Core) SetDNSIntercept(port4, port6 uint16, domains string) error {
+	if _, ok := c.procs["SetDNSIntercept"]; !ok {
+		return ErrNoDNSIntercept
+	}
+	d, err := cString(domains)
+	if err != nil {
+		return err
+	}
+	ok := int32(c.call("SetDNSIntercept", uintptr(port4), uintptr(port6), ptr(d))) != 0
+	runtime.KeepAlive(d)
+	if !ok {
+		return errors.New("分流核心拒绝了 DNS 接管设置（运行中不能更换端口）")
+	}
 	return nil
 }
 

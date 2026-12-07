@@ -85,6 +85,8 @@ export interface Check {
     // What to do when the entrance is IPv6 and this computer has no IPv6
     // network, else ''.
     noIPv6: string
+    // A warning about the entrance measured, else ''.
+    entranceNote: string
 }
 
 export interface DNSCheck {
@@ -93,6 +95,9 @@ export interface DNSCheck {
     advice: string
     servers: string[]
     failed: string[]
+    // The names resolved to a router's Fake-IP; fakeAdvice explains it.
+    fakeIP: boolean
+    fakeAdvice: string
 }
 
 export interface LogLine {

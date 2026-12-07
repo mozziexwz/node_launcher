@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -242,5 +243,25 @@ func TestIPv6RouteLoopback(t *testing.T) {
 	}
 	if err := IPv6Route(net.ParseIP("::1")); err != nil {
 		t.Fatalf("::1: %v", err)
+	}
+}
+
+// ResolveRelay takes the core's resolver, so the check measures the address
+// the core connects to.
+func TestResolveRelayUsesRelayLookup(t *testing.T) {
+	saved := RelayLookup
+	t.Cleanup(func() { RelayLookup = saved })
+	RelayLookup = func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("203.0.113.10"), net.ParseIP("::ffff:203.0.113.10"), net.ParseIP("2001:db8::10"), net.IPv4zero}, nil
+	}
+	ips, reason := ResolveRelay("relay.example", time.Second)
+	if reason != "" || len(ips) != 2 || ips[0].String() != "203.0.113.10" || ips[1].String() != "2001:db8::10" {
+		t.Fatalf("got %v %q", ips, reason)
+	}
+	RelayLookup = func(context.Context, string) ([]net.IP, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	if _, reason := ResolveRelay("relay.example", time.Second); reason != "中转域名解析失败" {
+		t.Fatalf("reason %q", reason)
 	}
 }

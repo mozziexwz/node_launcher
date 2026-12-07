@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	mlog "github.com/enfein/mieru/v3/pkg/log"
 
+	"github.com/mozziexwz/node_launcher/internal/dnsx"
 	"github.com/mozziexwz/node_launcher/internal/engine"
 	"github.com/mozziexwz/node_launcher/internal/logx"
 	"github.com/mozziexwz/node_launcher/internal/netenv"
@@ -56,6 +58,10 @@ type Redirector interface {
 	// SetLocalhostProxyPorts lists loopback TCP ports that rules may proxy
 	// while other localhost traffic stays direct (patch P4).
 	SetLocalhostProxyPorts(ports []uint16) error
+	// SetDNSIntercept sends this computer's DNS queries for the listed
+	// domains to the local DNS server on port4/port6 (patch P6); (0, 0, "")
+	// turns it off. Set it before Start.
+	SetDNSIntercept(port4, port6 uint16, domains string) error
 	// TraceConnections passes the redirector's connection decisions to fn
 	// until stop is called. Call it before Start and call stop only after
 	// Stop: the redirector reads the callback without a lock.
@@ -75,6 +81,8 @@ type Conflict struct {
 // System is the operating system as seen by the controller.
 type System interface {
 	Elevated() bool
+	// FlushDNSCache empties the Windows DNS client cache.
+	FlushDNSCache() error
 	Conflicts() []Conflict
 	RunningProcesses(names []string) []string
 	// StopDriver stops the packet driver service and reports its state.
@@ -187,6 +195,24 @@ type Deps struct {
 	Environment func() []string
 	System      System
 	Checks      CheckFuncs
+	// StartDNS starts the local DNS server for the game's domains; nil
+	// uses dnsx.ListenServer.
+	StartDNS func(dnsx.ServerConfig) (DNSServer, error)
+}
+
+// DNSServer is the local DNS server for the game's domains (dnsx.Server).
+type DNSServer interface {
+	Ports() (v4, v6 uint16)
+	Summary() string
+	Close() error
+}
+
+func listenDNS(cfg dnsx.ServerConfig) (DNSServer, error) {
+	s, err := dnsx.ListenServer(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // State is the acceleration state.
@@ -240,6 +266,12 @@ type session struct {
 
 	takeover *proxyTakeover // nil when SystemProxies is not set
 
+	// The game's DNS takeover: the local server and its DoH client through
+	// the node (nil when off), and probe.TakeoverOn or TakeoverOff.
+	dnsServer   DNSServer
+	dnsTunnel   *dnsx.Client
+	dnsTakeover string
+
 	diag      *connDiag
 	stopTrace func() // ends TraceConnections; only after the redirector stopped
 	observed  bool   // the engine reports its connections to diag
@@ -270,6 +302,7 @@ func New(deps Deps) *Controller {
 		deps.Log = log
 	}
 	mlog.SetOutput(log.Writer(logx.Core))
+	dnsx.Entrance.SetNotify(func(msg string) { log.Printf(logx.App, "%s", msg) })
 	settings, err := deps.Layout.LoadSettings()
 	if err != nil {
 		log.Printf(logx.App, "%v", err)
@@ -638,6 +671,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 			}
 		}
 	}
+	dnsServer, dnsTunnel, dnsTakeover := c.startDNSTakeover(red, eng, game, &undo)
 	stopTrace := red.TraceConnections(diag.decision)
 	undo = append(undo, stopTrace)
 	if !red.Start() {
@@ -645,6 +679,14 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 			return nil, nil, errDriverUnloading
 		}
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
+	}
+	if dnsTakeover == probe.TakeoverOn {
+		// Only now that the intercept runs: Fake-IP answers cached before
+		// would otherwise stay in use, and flushing earlier could let new
+		// ones in before the intercept starts.
+		if err := sys.FlushDNSCache(); err != nil {
+			c.log.Printf(logx.App, "刷新系统 DNS 缓存失败（%v）：加速前缓存的游戏域名解析结果要过期后才会更新", err)
+		}
 	}
 
 	if running := sys.RunningProcesses(game.Processes); len(running) > 0 {
@@ -657,8 +699,100 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	return &session{
 		config: s.CurrentConfig, cfg: cfg, transport: transport, eng: eng, proxyID: proxyID,
 		rules: rules, since: time.Now(), secrets: secrets, takeover: takeover,
+		dnsServer: dnsServer, dnsTunnel: dnsTunnel, dnsTakeover: dnsTakeover,
 		diag: diag, stopTrace: stopTrace, observed: observed,
 	}, warnings, nil
+}
+
+// startDNSTakeover starts the local DNS server for the game's domains and
+// points the redirector's intercept (patch P6) at it, so the game gets real
+// addresses even when a soft router answers with Fake-IPs. Without the
+// patch, or when the server cannot start, acceleration goes on without it.
+func (c *Controller) startDNSTakeover(red Redirector, eng CoreEngine, game profiles.Game, undo *[]func()) (DNSServer, *dnsx.Client, string) {
+	if len(game.DNSDomains) == 0 {
+		return nil, nil, ""
+	}
+	user, password := eng.Credential()
+	tunnel := dnsx.NewClient(dnsx.TunnelTiers(), dnsx.Options{
+		Dial: tunnelDial(probe.Proxy{Addr: eng.Addr().String(), User: user, Password: password}),
+	})
+	start := c.deps.StartDNS
+	if start == nil {
+		start = listenDNS
+	}
+	server, err := start(dnsx.ServerConfig{
+		Direct:  dnsx.Direct(),
+		Tunnel:  tunnel,
+		Allowed: dnsx.DomainMatcher(game.DNSDomains),
+		Log:     func(line string) { c.log.Printf(logx.App, "%s", line) },
+	})
+	if err != nil {
+		c.log.Printf(logx.App, "游戏域名 DNS 接管未启用：%v", err)
+		return nil, nil, probe.TakeoverOff
+	}
+	port4, port6 := server.Ports()
+	if err := red.SetDNSIntercept(port4, port6, game.DNSDomainList()); err != nil {
+		server.Close()
+		tunnel.CloseIdleConnections()
+		c.log.Printf(logx.App, "游戏域名 DNS 接管未启用：%v。经软路由 Fake-IP 上网时游戏可能被反作弊关闭，请更新 MSBOOST 启动器", err)
+		return nil, nil, probe.TakeoverOff
+	}
+	*undo = append(*undo, func() {
+		red.SetDNSIntercept(0, 0, "")
+		server.Close()
+		tunnel.CloseIdleConnections()
+	})
+	if port6 == 0 {
+		c.log.Printf(logx.App, "游戏域名 DNS 接管已就绪：%d 个域名，本地端口 %d（仅 IPv4）", len(game.DNSDomains), port4)
+	} else {
+		c.log.Printf(logx.App, "游戏域名 DNS 接管已就绪：%d 个域名，本地端口 %d（IPv4）、%d（IPv6）", len(game.DNSDomains), port4, port6)
+	}
+	return server, tunnel, probe.TakeoverOn
+}
+
+// stopDNSTakeover runs after the redirector stopped: nothing is sent to the
+// local server any more.
+func (c *Controller) stopDNSTakeover(red Redirector, sess *session) {
+	if sess.dnsServer == nil {
+		return
+	}
+	if err := red.SetDNSIntercept(0, 0, ""); err != nil {
+		c.log.Printf(logx.App, "关闭游戏域名 DNS 接管失败：%v", err)
+	}
+	sess.dnsServer.Close()
+	if sess.dnsTunnel != nil {
+		sess.dnsTunnel.CloseIdleConnections()
+	}
+	// The answers given while accelerating go too.
+	if err := c.deps.System.FlushDNSCache(); err != nil {
+		c.log.Printf(logx.App, "刷新系统 DNS 缓存失败：%v", err)
+	}
+	c.log.Printf(logx.App, "%s", sess.dnsServer.Summary())
+}
+
+// tunnelDial opens a connection through the node's local SOCKS5 port, for
+// DoH when the direct servers fail.
+func tunnelDial(p probe.Proxy) dnsx.DialFunc {
+	return func(ctx context.Context, _, addr string) (net.Conn, error) {
+		host, portText, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil {
+			return nil, err
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(5 * time.Second)
+		}
+		conn, err := probe.DialSOCKS5(p, host, port, deadline)
+		if err != nil {
+			return nil, err
+		}
+		conn.SetDeadline(time.Time{}) // the HTTP client sets its own
+		return conn, nil
+	}
 }
 
 // observer is implemented by engines that report the connections they serve
@@ -748,6 +882,7 @@ func (c *Controller) Stop() error {
 	if sess.stopTrace != nil {
 		sess.stopTrace() // only now: the redirector no longer calls back
 	}
+	c.stopDNSTakeover(red, sess)
 	ids := make([]uint32, 0, len(sess.rules))
 	for _, id := range sess.rules {
 		ids = append(ids, id)
@@ -860,7 +995,13 @@ type CheckResult struct {
 	// NoIPv6: the entrance is IPv6 and this computer has no IPv6 network
 	// that reaches it (probe.NoIPv6 says what to do).
 	NoIPv6 bool
+	// EntranceNote warns about the entrance measured, else "".
+	EntranceNote string
 }
+
+// entranceFakeIP: DoH could not reach past the router's Fake-IP, so the
+// entrance is measured, and connected, through the router.
+const entranceFakeIP = "入口域名被本机 DNS 解析为 Fake-IP，且通过 DoH 获取真实地址失败，已回退使用系统解析结果：测到的是到软路由的延迟，连接要经软路由转发"
 
 // Check runs the exit-IP lookup, the entrance TCP latency, the full-path game
 // latency and the game's DNS lookups. Each is independent: one failing never
@@ -917,7 +1058,7 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 		result.ExitIPError = noIPv6.Error()
 		result.Entrance = probe.Unavailable(noIPv6.Error())
 		result.Game = probe.Unavailable(noIPv6.Error())
-		result.DNS = <-dns
+		result.DNS = withTakeover(<-dns, sess)
 		c.logCheck(result)
 		return result, nil
 	}
@@ -935,9 +1076,12 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 	case target.Err != "":
 		result.Entrance = probe.Unavailable(target.Err)
 	default:
-		if ips, reason := checks.ResolveEntrance(target.Address, probe.AttemptTimeout); reason != "" {
+		if ips, reason := checks.ResolveEntrance(target.Address, probe.RelayResolveTimeout); reason != "" {
 			result.Entrance = probe.Unavailable(reason)
 		} else {
+			if dnsx.ContainsFakeIP(ips) {
+				result.EntranceNote = entranceFakeIP
+			}
 			var used net.IP
 			result.Entrance, used = checks.Entrance(ips, target.Port, probe.DefaultSampleCount, probe.AttemptTimeout)
 			if used != nil {
@@ -955,7 +1099,7 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 		result.ExitIPError = udpBlocked
 		result.Game = probe.Unavailable(udpBlocked)
 	}
-	result.DNS = <-dns
+	result.DNS = withTakeover(<-dns, sess)
 	c.logCheck(result)
 	return result, nil
 }
@@ -967,12 +1111,27 @@ func (c *Controller) logCheck(r CheckResult) {
 	}
 	c.log.Printf(logx.App, "网络检测（%s）：到游戏服务器 IPv4 %s；到中转 %s；到游戏 %s；本机 DNS %s", strings.ToUpper(r.Transport),
 		orText(r.ExitIP, r.ExitIPError), r.Entrance.Compact(), r.Game.Compact(), dnsText)
+	if r.EntranceNote != "" {
+		c.log.Printf(logx.App, "网络检测：%s", r.EntranceNote)
+	}
 }
 
 // GameDNS checks whether this computer resolves the game's host names; the
 // support bundle runs it on its own.
 func (c *Controller) GameDNS(ctx context.Context) probe.DNSResult {
-	return c.deps.Checks.GameDNS(ctx)
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	return withTakeover(c.deps.Checks.GameDNS(ctx), sess)
+}
+
+// withTakeover notes whether the launcher answers the game's lookups, which
+// changes what the result says about Fake-IPs.
+func withTakeover(r probe.DNSResult, sess *session) probe.DNSResult {
+	if sess != nil {
+		r.Takeover = sess.dnsTakeover
+	}
+	return r
 }
 
 func orText(value, fallback string) string {

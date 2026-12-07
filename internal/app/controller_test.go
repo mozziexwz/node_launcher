@@ -8,11 +8,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/mozziexwz/node_launcher/internal/dnsx"
 	"github.com/mozziexwz/node_launcher/internal/engine"
 	"github.com/mozziexwz/node_launcher/internal/logx"
 	"github.com/mozziexwz/node_launcher/internal/probe"
@@ -54,6 +56,11 @@ type fakeRedirector struct {
 	// stay as they are; traceLog records where tracing began and ended.
 	traceFn  func(ConnEvent)
 	traceLog []string
+
+	// SetDNSIntercept calls, kept apart the same way; noDNSIntercept stands
+	// for a core without patch P6.
+	dnsLog         []string
+	noDNSIntercept bool
 }
 
 func newFakeRedirector() *fakeRedirector {
@@ -139,6 +146,23 @@ func (r *fakeRedirector) SetLocalhostProxyPorts(ports []uint16) error {
 	return nil
 }
 
+func (r *fakeRedirector) SetDNSIntercept(port4, port6 uint16, domains string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.noDNSIntercept {
+		return errors.New("分流核心不支持接管游戏域名的 DNS 解析")
+	}
+	started := slices.Contains(r.calls, "start")
+	r.dnsLog = append(r.dnsLog, fmt.Sprintf("%d/%d %s started=%v", port4, port6, domains, started))
+	return nil
+}
+
+func (r *fakeRedirector) dnsCalls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.dnsLog...)
+}
+
 func (r *fakeRedirector) DeleteRule(id uint32) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -206,8 +230,39 @@ type fakeSystem struct {
 	driverStops int
 	cleanups    int
 	unloading   int // DriverUnloading answers true this many times; -1 forever
+	flushes     int
 	mu          sync.Mutex
 }
+
+func (s *fakeSystem) FlushDNSCache() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushes++
+	return nil
+}
+
+func (s *fakeSystem) flushCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushes
+}
+
+// fakeDNS stands in for the local DNS server.
+type fakeDNS struct {
+	mu     sync.Mutex
+	cfg    dnsx.ServerConfig
+	closed int
+}
+
+func (d *fakeDNS) Ports() (uint16, uint16) { return 53001, 53002 }
+func (d *fakeDNS) Summary() string         { return "游戏域名 DNS 接管汇总：测试" }
+func (d *fakeDNS) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed++
+	return nil
+}
+func (d *fakeDNS) closeCount() int { d.mu.Lock(); defer d.mu.Unlock(); return d.closed }
 
 func (s *fakeSystem) DriverUnloading() bool {
 	s.mu.Lock()
@@ -256,6 +311,10 @@ type harness struct {
 
 	// proxies, when not nil, enables the system proxy takeover.
 	proxies func() []sysproxy.Endpoint
+
+	// dns are the local DNS servers started; dnsErr fails their start.
+	dns    []*fakeDNS
+	dnsErr error
 
 	// environment is Deps.Environment; observe makes the engines report
 	// their connections (observedEngine).
@@ -381,6 +440,16 @@ func newHarness(t *testing.T, mutate func(*harness)) *harness {
 		Environment:   h.environment,
 		System:        h.sys,
 		Checks:        h.fakeChecks(),
+		StartDNS: func(cfg dnsx.ServerConfig) (DNSServer, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.dnsErr != nil {
+				return nil, h.dnsErr
+			}
+			d := &fakeDNS{cfg: cfg}
+			h.dns = append(h.dns, d)
+			return d, nil
+		},
 	})
 	return h
 }
@@ -437,6 +506,102 @@ func TestStartStopHappyPath(t *testing.T) {
 	}
 	if h.loads != 1 {
 		t.Fatalf("redirector loaded %d times", h.loads)
+	}
+}
+
+// ---- DNS takeover ----
+
+func logText(h *harness) string {
+	var lines []string
+	for _, e := range h.log.Recent(200) {
+		lines = append(lines, e.Text)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestStartTakesOverGameDNS(t *testing.T) {
+	h := newHarness(t, nil)
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	game := profiles.DefaultMapleStory()
+	want := "53001/53002 " + game.DNSDomainList() + " started=false"
+	if got := h.red.dnsCalls(); len(got) != 1 || got[0] != want {
+		t.Fatalf("intercept calls %q, want %q: set before the redirector starts", got, want)
+	}
+	if len(h.dns) != 1 || h.sys.flushCount() != 1 {
+		t.Fatalf("%d DNS servers, %d flushes", len(h.dns), h.sys.flushCount())
+	}
+	cfg := h.dns[0].cfg
+	if cfg.Direct == nil || cfg.Tunnel == nil || !cfg.Allowed("x-csauth.ngs.nexon.com") || cfg.Allowed("example.com") {
+		t.Fatalf("server config %+v", cfg)
+	}
+	if got := h.c.GameDNS(context.Background()).Takeover; got != probe.TakeoverOn {
+		t.Fatalf("takeover %q while accelerating", got)
+	}
+
+	if err := h.c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.red.dnsCalls(); len(got) != 2 || !strings.HasPrefix(got[1], "0/0  ") {
+		t.Fatalf("intercept calls %q, want it turned off", got)
+	}
+	if h.dns[0].closeCount() != 1 || h.sys.flushCount() != 2 {
+		t.Fatalf("server closed %d times, %d flushes", h.dns[0].closeCount(), h.sys.flushCount())
+	}
+	if text := logText(h); !strings.Contains(text, "游戏域名 DNS 接管已就绪：16 个域名") || !strings.Contains(text, "游戏域名 DNS 接管汇总") {
+		t.Fatalf("log:\n%s", text)
+	}
+	if got := h.c.GameDNS(context.Background()).Takeover; got != "" {
+		t.Fatalf("takeover %q when idle", got)
+	}
+}
+
+// A core without patch P6 still accelerates; the check then says the
+// launcher needs an update when it sees a Fake-IP.
+func TestStartWithoutDNSInterceptGoesOn(t *testing.T) {
+	h := newHarness(t, func(h *harness) { h.red.noDNSIntercept = true })
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.dns) != 1 || h.dns[0].closeCount() != 1 || h.sys.flushCount() != 0 {
+		t.Fatalf("%d servers, closed %d, %d flushes", len(h.dns), h.dns[0].closeCount(), h.sys.flushCount())
+	}
+	if got := h.c.GameDNS(context.Background()).Takeover; got != probe.TakeoverOff {
+		t.Fatalf("takeover %q", got)
+	}
+	if !strings.Contains(logText(h), "游戏域名 DNS 接管未启用：分流核心不支持") {
+		t.Fatalf("log:\n%s", logText(h))
+	}
+	if err := h.c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if h.dns[0].closeCount() != 1 || h.sys.flushCount() != 0 {
+		t.Fatal("stop touched a takeover that never ran")
+	}
+}
+
+func TestStartGoesOnWhenDNSServerFails(t *testing.T) {
+	h := newHarness(t, func(h *harness) { h.dnsErr = errors.New("本地 DNS 服务无法监听 IPv4") })
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.red.dnsCalls()) != 0 || !strings.Contains(logText(h), "游戏域名 DNS 接管未启用：本地 DNS 服务无法监听 IPv4") {
+		t.Fatalf("intercept %q, log:\n%s", h.red.dnsCalls(), logText(h))
+	}
+	h.c.Stop()
+}
+
+func TestFailedStartUndoesDNSTakeover(t *testing.T) {
+	h := newHarness(t, func(h *harness) { h.red.startFails = true })
+	if _, err := h.c.Start(); err == nil {
+		t.Fatal("start succeeded")
+	}
+	if got := h.red.dnsCalls(); len(got) != 2 || !strings.HasPrefix(got[1], "0/0  ") {
+		t.Fatalf("intercept calls %q", got)
+	}
+	if h.dns[0].closeCount() != 1 {
+		t.Fatalf("server closed %d times", h.dns[0].closeCount())
 	}
 }
 
@@ -979,6 +1144,29 @@ func TestCheckReportsGameDNS(t *testing.T) {
 	want := "；本机 DNS 解析失败（1 个中 1 个）：us-sso.nexon.io 超时；公共 DNS 能解析"
 	if got := h.log.Recent(1)[0].Text; !strings.HasSuffix(got, want) {
 		t.Fatalf("log %q lacks %q", got, want)
+	}
+}
+
+// An entrance domain that still resolves to a Fake-IP (DoH failed too) is
+// measured, with a note that the latency is the soft router's.
+func TestCheckNotesFakeIPEntrance(t *testing.T) {
+	domain := func(h *harness) {
+		m := exampleConfig(t)
+		server := m["profiles"].([]any)[0].(map[string]any)["servers"].([]any)[0].(map[string]any)
+		delete(server, "ipAddress")
+		server["domainName"] = "relay.example.invalid"
+		writeConfig(t, h.layout, "直连.json", m)
+	}
+	h, r := runCheck(t, checkMode{resolved: []string{"198.18.0.7"}}, domain)
+	if r.EntranceNote == "" || !strings.Contains(r.EntranceNote, "Fake-IP") || r.EntranceTarget != "198.18.0.7:8964" {
+		t.Fatalf("note %q, target %q", r.EntranceNote, r.EntranceTarget)
+	}
+	if !strings.Contains(logText(h), "网络检测：入口域名被本机 DNS 解析为 Fake-IP") {
+		t.Fatalf("log:\n%s", logText(h))
+	}
+	_, r = runCheck(t, checkMode{resolved: []string{"192.0.2.10"}}, domain)
+	if r.EntranceNote != "" {
+		t.Fatalf("note %q for a real address", r.EntranceNote)
 	}
 }
 

@@ -100,6 +100,10 @@ func (a coreAdapter) SetLocalhostProxyPorts(ports []uint16) error {
 	return a.core.SetLocalhostProxyPorts(ports)
 }
 
+func (a coreAdapter) SetDNSIntercept(port4, port6 uint16, domains string) error {
+	return a.core.SetDNSIntercept(port4, port6, domains)
+}
+
 // TraceConnections turns on the core's connection callback, with its
 // per-target deduplication, and passes the events to fn on a goroutine of
 // its own. stop turns the callback off and delivers what is still queued.
@@ -163,6 +167,8 @@ func (a coreAdapter) Stop() bool  { return a.core.Stop() }
 type windowsSystem struct{}
 
 func (windowsSystem) Elevated() bool { return winsys.IsElevated() }
+
+func (windowsSystem) FlushDNSCache() error { return winsys.FlushDNSCache() }
 
 func (windowsSystem) DriverUnloading() bool {
 	return redirector.ServiceUnloading(redirector.WinDivertService)

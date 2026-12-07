@@ -52,6 +52,25 @@ func TestDisplayGroupsCoverTheListExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestIsOfficialProcess(t *testing.T) {
+	for _, p := range []string{"MapleStory.exe", "maplestory.exe", "nexon_launcher.exe", "BlackCipher64.aes",
+		"grap-core64.aes", "cefhelper.exe"} {
+		if !IsOfficialProcess(p) {
+			t.Errorf("%s should be an official game process", p)
+		}
+	}
+	not := []string{"", "MapleLegends.exe", "maplelegends.exe", "MapleRoyals.exe", "mr.dll", "DreamMS.exe",
+		"chrome.exe", "MapleStory"}
+	for _, a := range Addons() {
+		not = append(not, a.Processes...)
+	}
+	for _, p := range not {
+		if IsOfficialProcess(p) {
+			t.Errorf("%s is not an official game process", p)
+		}
+	}
+}
+
 func TestAddons(t *testing.T) {
 	game := make(map[string]bool)
 	for _, p := range DefaultMapleStory().Processes {
@@ -88,6 +107,59 @@ func TestValidateProcessName(t *testing.T) {
 	}
 	for _, bad := range []string{"", " ", " a.exe", "a.exe;b.exe", "*", "**"} {
 		if err := ValidateProcessName(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// The DNS takeover list is the node's 16 official domains, no more.
+func TestDNSDomains(t *testing.T) {
+	g := DefaultMapleStory()
+	if len(g.DNSDomains) != 16 {
+		t.Fatalf("got %d DNS domains, want the node's 16 official ones", len(g.DNSDomains))
+	}
+	for _, d := range g.DNSDomains {
+		if err := ValidateDomainPattern(d); err != nil {
+			t.Error(err)
+		}
+		if !strings.HasPrefix(d, "*.") {
+			t.Errorf("%q should cover the domain and its subdomains", d)
+		}
+	}
+	for _, want := range []string{"*.nexon.com", "*.nexon.io", "*.maplestory.com", "*.beanfun.com", "*.sdo.com"} {
+		if !slices.Contains(g.DNSDomains, want) {
+			t.Errorf("%s missing", want)
+		}
+	}
+	for _, d := range GameDomains() {
+		if !matchesAny(g.DNSDomains, d.Host) {
+			t.Errorf("the check's domain %s is not taken over", d.Host)
+		}
+	}
+	list := g.DNSDomainList()
+	if strings.HasSuffix(list, ";") || !strings.HasPrefix(list, "*.nexon.com;*.nexon.net;") {
+		t.Fatalf("unexpected list %q", list)
+	}
+}
+
+func matchesAny(patterns []string, host string) bool {
+	for _, p := range patterns {
+		suffix := strings.TrimPrefix(p, "*.")
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestValidateDomainPattern(t *testing.T) {
+	for _, ok := range []string{"nexon.com", "*.nexon.com", "x-csauth.ngs.nexon.com"} {
+		if err := ValidateDomainPattern(ok); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "*", "*.", "**", ".", "a.com;b.com", "a.com,b.com", "a .com", "nexon.com."} {
+		if err := ValidateDomainPattern(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
