@@ -3,7 +3,7 @@
 > 日期：2026-12-07
 > 涉及：MSBOOST 启动器（`MSBOOST-Launcher.exe`、`msboostctl`、自编 `ProxyBridgeCore.dll` 补丁 P6）
 > 代码基准：启动器 `8b283d5`（v1.2.1）；内嵌 mieru v3.39.0；分流核心 ProxyBridge v4.1.0（已有补丁 P1、P4、P5；文中 ProxyBridge 行号均按子模块原文 `third_party/ProxyBridge/Windows/src/` 计算，与 `.cache/core-src/` 已打补丁后的行号略有偏移）
-> 状态：阶段一至三已实施（分支 `feat/clash-fakeip`，PR #13）；CI 的 MSVC 编译无警告；2026-12-07 两轮真机测试通过核心场景（见第 9 节末），其余验收项待做
+> 状态：阶段一至三已实施（分支 `feat/clash-fakeip`，PR #13）；CI 的 MSVC 编译无警告；2026-12-07 三轮真机测试（Clash Fake-IP 两轮、无 Clash 一轮）通过，见第 9 节末；未测项见第 7 节
 
 ## 1. 问题背景与结论
 
@@ -355,10 +355,10 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 lo
 - [x] **问题 1 — 域名入口（IPv6）**：导入入口为 IPv6 域名的配置，通过 IPv4 DoH（`223.5.5.5`）及 IPv6 DoH 均能解析出真实 IPv6 入口，入口测速和加速正常（实测：`dmit1v6.msboost.de` 本机 DNS 给 `198.18.27.186`，DoH 得到真实 IPv6，入口 155 ms，加速正常；未分别验证 IPv4 与 IPv6 两类 DoH 服务器）
 - [ ] **问题 1 — 软路由 53 端口劫持验证**：软路由开启 DNS 劫持时，网络检测的“公共 DNS 对照”与入口解析均不受劫持影响，返回真实 IP
 - [ ] **问题 2 — 加速中域名解析验证**：未加速时 `nslookup x-csauth.ngs.nexon.com` 返回 `198.18.x.x`；点击“开始加速”后，再查 `us-sso.nexon.io`、`x-csauth.ngs.nexon.com`、`config.na.nexon.com` 均直接返回真实公网 IP（且“网络检测”本机 DNS 一项显示正常）
-- [ ] **问题 2 — 非游戏流量零干扰验证**：加速期间，电脑浏览器查 `youtube.com` / `google.com` 仍从软路由拿到 `198.18.x.x`，科学上网与国内直连完全正常
-- [ ] **问题 2 — MapleStory 实机验证**：先开 MSBOOST 加速，再打开 Nexon Launcher / Steam 与 MapleStory，登录、选服、进图、换频道、挂机 30 分钟以上不触发反作弊强退；诊断包日志中无游戏进程访问 `198.18.x.x` 记录（若有则核对漏网域名）（部分完成：登录并进入频道服务器，游戏连接全是真实地址、无反作弊强退；30 分钟挂机待测）
-- [ ] **停止与异常退出验证**：停止加速或强杀进程后，Windows DNS 解析立刻恢复原状，无端口/规则/注册表残留
-- [ ] **无 Clash 普通网络回归**：在不使用软路由/代理的普通家庭网络下，入口解析沿用系统 DNS，游戏登录与延迟表现与 v1.2.1 一致
+- [x] **问题 2 — 非游戏流量零干扰验证**：加速期间，电脑浏览器查 `youtube.com` / `google.com` 仍从软路由拿到 `198.18.x.x`，科学上网与国内直连完全正常（由日志确认：加速期间名单外的 `ml.netcat.be` 仍从软路由拿到 `198.18.6.134`；未专门用浏览器测）
+- [x] **问题 2 — MapleStory 实机验证**：先开 MSBOOST 加速，再打开 Nexon Launcher / Steam 与 MapleStory，登录、选服、进图、换频道、挂机 30 分钟以上不触发反作弊强退；诊断包日志中无游戏进程访问 `198.18.x.x` 记录（若有则核对漏网域名）（实测：Clash Fake-IP 下登录、进频道，游戏连接全是真实地址、无强退；无 Clash 下加速 31 分钟、换频道约 10 次，游戏一直在线。两种网络下游戏域名都由接管答复，路由器不参与）
+- [ ] **停止与异常退出验证**：停止加速或强杀进程后，Windows DNS 解析立刻恢复原状，无端口/规则/注册表残留（部分：停止加速后本机 DNS 立即恢复为软路由的 Fake-IP；强杀进程和残留检查未测）
+- [x] **无 Clash 普通网络回归**：在不使用软路由/代理的普通家庭网络下，入口解析沿用系统 DNS，游戏登录与延迟表现与 v1.2.1 一致（实测：路由器 DNS 对只有 IPv6 的入口域名回 no such host，自动改用 DoH 解析成功；接管 112 次查询失败 0；到中转 155 ms、到游戏 196 ms，与 Clash 下相当；本机没有 v1.2.1 在普通网络下的延迟记录可直接对比）
 
 ## 8. 风险与边界说明
 
@@ -388,13 +388,16 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 lo
 - **验证情况**：`go vet ./...`、`go test ./...`（`internal/dnsx` 另跑了 `-race`）、前端 `tsc --noEmit` 通过；补丁经 `prepare-core-src.ps1` 应用与反向检查通过；PR #13 的 CI 中 MSVC 编译无警告。
 - **只对官服进程告警 Fake-IP**：诊断日志只在官服进程（游戏进程名单中去掉私服客户端，见 `profiles.IsOfficialProcess`）连到 Fake-IP 时标记并汇总“可能被反作弊关闭”。私服客户端（`MapleRoyals.exe`、`mr.dll`、`MapleLegends.exe`、`DreamMS.exe`）和加速项（Discord、Steam）的域名本来就不在接管名单内，也不受 Nexon 反作弊监控，不再误报；节点请求只有地址、没有进程名，某个 Fake-IP 若只被这些程序连过，同样不计入。
 
-### 真机测试（2026-12-07，构建 `dev-4a57865`）
+### 真机测试（2026-12-07）
 
-环境：Clash 软路由 Fake-IP（`192.168.11.1`），本机另开系统代理 `127.0.0.1:7897`；节点 `LAX-DMIT-IPV6`，入口为 IPv6 域名；游戏为 GMS（Nexon Launcher）。
+环境：网卡 DNS 为路由器 `192.168.11.1`（前两轮开着 Clash Fake-IP，第三轮关闭 Clash），本机另开系统代理 `127.0.0.1:7897`；节点 `LAX-DMIT-IPV6`，入口为 IPv6 域名；游戏为 GMS（Nexon Launcher）。
 
 | 轮次 | 软路由 | 结果 |
 | --- | --- | --- |
-| 09:50（UDP） | 仍残留 Nexon 的 `fake-ip-filter` | 入口 `198.18.0.68` → DoH 真实 IPv6；接管 36 次查询（直连 DoH 30、缓存 5、合并 1，失败 0）；游戏登录、进频道，连接全为真实地址，用户自行关闭游戏。`MapleLegends.exe` 连私服 `ml.netcat.be` 得到 Fake-IP，触发了本不该有的反作弊告警（已修） |
-| 10:17（TCP） | 已移除全部 Nexon 过滤规则；未加速时检测显示 4 个游戏域名全是 Fake-IP | 入口 `198.18.27.186` → DoH 真实 IPv6；接管 24 次查询（直连 DoH 23、缓存 1，失败 0）；登录服 `login-mscw`、反作弊 `x-csauth`、`us-sso`、`ccu-edge` 和频道服务器均为真实地址，无 Fake-IP 记录，无强退；停止加速后本机 DNS 立即恢复为软路由的 Fake-IP |
+| 09:50（UDP，`dev-4a57865`） | 仍残留 Nexon 的 `fake-ip-filter` | 入口 `198.18.0.68` → DoH 真实 IPv6；接管 36 次查询（直连 DoH 30、缓存 5、合并 1，失败 0）；游戏登录、进频道，连接全为真实地址，用户自行关闭游戏。`MapleLegends.exe` 连私服 `ml.netcat.be` 得到 Fake-IP，触发了本不该有的反作弊告警（已修） |
+| 10:17（TCP，`dev-4a57865`） | 已移除全部 Nexon 过滤规则；未加速时检测显示 4 个游戏域名全是 Fake-IP | 入口 `198.18.27.186` → DoH 真实 IPv6；接管 24 次查询（直连 DoH 23、缓存 1，失败 0）；登录服 `login-mscw`、反作弊 `x-csauth`、`us-sso`、`ccu-edge` 和频道服务器均为真实地址，无 Fake-IP 记录，无强退；停止加速后本机 DNS 立即恢复为软路由的 Fake-IP |
+| 11:27（TCP，`dev-84f7969`） | 关闭 Clash，普通网络 | 路由器 DNS 对只有 IPv6 的入口域名回 no such host，自动改用 DoH 得到真实 IPv6，到中转 155 ms；接管 112 次查询（直连 DoH 100、缓存 5、合并 7，失败 0）；加速 31 分钟，登录后换频道约 10 次，游戏一直在线，到导出诊断包时仍在运行；没有误报 |
 
-未覆盖：IPv4 域名入口、DNS 劫持、非游戏流量零干扰、30 分钟挂机、无 Clash 网络回归。
+未覆盖：IPv4 域名入口、软路由 DNS 劫持、强杀进程后的恢复、Fake-IP 下的 Discord 语音（UDP）、本机 Clash TUN 模式。
+
+附带收获：v1.2.1 入口只用系统 DNS，在第三轮的网络里这条 IPv6 线路的入口会解析失败；现在系统 DNS 失败时改用 DoH，同样能连上。
