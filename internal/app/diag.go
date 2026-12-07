@@ -58,6 +58,7 @@ type connDiag struct {
 	proxies   map[int]string  // local proxy port -> what it stands for
 	decisions map[string]bool
 	targets   map[string]bool
+	quietFake map[string]bool // Fake-IPs other programs connected to, which raise no warning
 	decLines  int
 	reqLines  int
 	stats     connStats
@@ -71,6 +72,7 @@ func newConnDiag(log *logx.Logger) *connDiag {
 		proxies:   map[int]string{},
 		decisions: map[string]bool{},
 		targets:   map[string]bool{},
+		quietFake: map[string]bool{},
 	}
 }
 
@@ -136,7 +138,14 @@ func (d *connDiag) decision(ev ConnEvent) {
 	if v6 {
 		d.stats.ipv6Targets++
 	}
+	// Only the official game's Fake-IPs are a warning sign. Private servers
+	// and addons (Discord, Steam) are left to the router on purpose, and
+	// Nexon's anti-cheat does not watch them.
 	fake := ip != nil && dnsx.IsFakeIP(ip)
+	if fake && !profiles.IsOfficialProcess(ev.Process) {
+		d.quietFake[ip.String()] = true
+		fake = false
+	}
 	if fake {
 		d.stats.fakeIPTargets++
 	}
@@ -156,8 +165,8 @@ func (d *connDiag) decision(ev ConnEvent) {
 		net.JoinHostPort(ev.DestIP, strconv.Itoa(int(ev.Port))), proto, verdict, fakeNote(fake))
 }
 
-// fakeNote marks a target that is a soft router's Fake-IP: its domain was
-// not taken over, so the game may have seen the Fake-IP too.
+// fakeNote marks an official game target that is a soft router's Fake-IP:
+// its domain was not taken over, so the game may have seen the Fake-IP too.
 func fakeNote(fake bool) string {
 	if fake {
 		return "（Fake-IP，域名可能不在 DNS 接管名单内）"
@@ -195,7 +204,13 @@ func (d *connDiag) request(r engine.Request) {
 		d.stats.byIPv4++
 		kind = "IPv4 地址，未拿到域名"
 	}
-	fake := !r.Domain && dnsx.IsFakeIP(net.ParseIP(r.Host))
+	// A request names no program: a Fake-IP that only other programs connected
+	// to (say Discord, with an address it looked up before acceleration) is
+	// left out, as in decision.
+	fake := false
+	if ip := net.ParseIP(r.Host); !r.Domain && dnsx.IsFakeIP(ip) {
+		fake = !d.quietFake[ip.String()]
+	}
 	if fake {
 		d.stats.fakeIPTargets++
 	}

@@ -164,6 +164,43 @@ func TestConnDiagFakeIPAndTunnelDoH(t *testing.T) {
 	}
 }
 
+// Only the official game's Fake-IPs raise the anti-cheat warning. A private
+// server's (MapleLegends.exe met one on a real soft router) and the addons'
+// are left to the router on purpose, and so is a node request for a Fake-IP
+// that only such a program connected to.
+func TestConnDiagFakeIPOnlyForOfficialProcesses(t *testing.T) {
+	d, log := newTestDiag(t)
+	list := []string{profiles.DefaultMapleStory().ProcessList()}
+	for _, a := range profiles.Addons() {
+		list = append(list, a.ProcessList())
+	}
+	d.setPrograms(strings.Join(list, ";"))
+	for _, ev := range []ConnEvent{
+		{"MapleLegends.exe", "198.18.6.134", 8484, "Proxy SOCKS5://127.0.0.1:40000"},
+		{"Discord.exe", "198.18.1.10", 443, "Proxy SOCKS5://127.0.0.1:40000"},
+		{"steamwebhelper.exe", "198.18.1.11", 443, "Proxy SOCKS5://127.0.0.1:40000"},
+	} {
+		d.decision(ev)
+	}
+	d.request(engine.Request{Command: "CONNECT", Host: "ml.netcat.be", Port: 8484, Domain: true, Up: 374, Down: 559})
+	d.request(engine.Request{Command: "CONNECT", Host: "198.18.1.10", Port: 443, Up: 517}) // Discord's cached Fake-IP
+	d.finish()
+	text := strings.Join(connLines(log), "\n")
+	for _, want := range []string{
+		"MapleLegends.exe → 198.18.6.134:8484 TCP，加速\n",
+		"Discord.exe → 198.18.1.10:443 TCP，加速\n",
+		"steamwebhelper.exe → 198.18.1.11:443 TCP，加速\n",
+		"经节点 198.18.1.10:443（IPv4 地址，未拿到域名）：上行 517 B，下行 0 B，用时 不到 1 秒，没有收到任何回应\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("log lacks %q", strings.TrimSpace(want))
+		}
+	}
+	if strings.Contains(text, "Fake-IP") {
+		t.Errorf("a Fake-IP outside the official game was flagged:\n%s", text)
+	}
+}
+
 func TestConnDiagLimits(t *testing.T) {
 	d, log := newTestDiag(t)
 	for i := 0; i < maxDecisionLines+30; i++ {

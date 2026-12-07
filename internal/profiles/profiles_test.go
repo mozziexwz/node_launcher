@@ -52,6 +52,25 @@ func TestDisplayGroupsCoverTheListExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestIsOfficialProcess(t *testing.T) {
+	for _, p := range []string{"MapleStory.exe", "maplestory.exe", "nexon_launcher.exe", "BlackCipher64.aes",
+		"grap-core64.aes", "cefhelper.exe"} {
+		if !IsOfficialProcess(p) {
+			t.Errorf("%s should be an official game process", p)
+		}
+	}
+	not := []string{"", "MapleLegends.exe", "maplelegends.exe", "MapleRoyals.exe", "mr.dll", "DreamMS.exe",
+		"chrome.exe", "MapleStory"}
+	for _, a := range Addons() {
+		not = append(not, a.Processes...)
+	}
+	for _, p := range not {
+		if IsOfficialProcess(p) {
+			t.Errorf("%s is not an official game process", p)
+		}
+	}
+}
+
 func TestAddons(t *testing.T) {
 	game := make(map[string]bool)
 	for _, p := range DefaultMapleStory().Processes {

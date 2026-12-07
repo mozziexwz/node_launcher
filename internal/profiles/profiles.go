@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 )
 
@@ -65,7 +66,7 @@ func DefaultMapleStory() Game {
 			"grap-core64.aes", "grap-communicator64.aes", "grap-updater.aes",
 			"BlackCipher64.aes", "BlackCall64.aes", "BlackXchg.aes",
 			"UnityCrashHandler64.exe", "CrashReportClient.exe",
-			"MapleRoyals.exe", "mr.dll", "MapleLegends.exe", "DreamMS.exe",
+			"MapleRoyals.exe", "mr.dll", "MapleLegends.exe", "DreamMS.exe", // privateClients
 		},
 		Protocol:          ProtocolBoth,
 		SendDomainToProxy: true,
@@ -118,8 +119,34 @@ func DisplayGroups() []Group {
 			"grap-core64.aes", "grap-communicator64.aes", "grap-updater.aes",
 			"BlackCipher64.aes", "BlackCall64.aes", "BlackXchg.aes"}},
 		{Name: "崩溃上报", Processes: []string{"UnityCrashHandler64.exe", "CrashReportClient.exe"}},
-		{Name: "其他客户端", Processes: []string{"MapleRoyals.exe", "mr.dll", "MapleLegends.exe", "DreamMS.exe"}},
+		{Name: "其他客户端", Processes: slices.Clone(privateClients)},
 	}
+}
+
+// privateClients are the private servers' clients in DefaultMapleStory. Their
+// domains are not taken over (officialDNSDomains), and Nexon's anti-cheat
+// does not watch them.
+var privateClients = []string{"MapleRoyals.exe", "mr.dll", "MapleLegends.exe", "DreamMS.exe"}
+
+// IsOfficialProcess reports whether image, an image name such as
+// "MapleStory.exe", is one of the official game's processes, the ones Nexon's
+// anti-cheat watches: in DefaultMapleStory but not a private server's client.
+// Being derived from the game's list, a process added there counts at once;
+// addons (Discord, Steam) are not in it, so they never do. A path pattern is
+// compared by its file name. Case is ignored.
+func IsOfficialProcess(image string) bool {
+	if image == "" || slices.ContainsFunc(privateClients, func(p string) bool { return strings.EqualFold(p, image) }) {
+		return false
+	}
+	for _, p := range DefaultMapleStory().Processes {
+		if i := strings.LastIndexAny(p, `\/`); i >= 0 {
+			p = p[i+1:]
+		}
+		if strings.EqualFold(p, image) {
+			return true
+		}
+	}
+	return false
 }
 
 // mswWebHelper is MapleStory Worlds' web view helper. Other apps use the name
