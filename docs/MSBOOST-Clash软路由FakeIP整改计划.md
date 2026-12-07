@@ -3,7 +3,7 @@
 > 日期：2026-12-07
 > 涉及：MSBOOST 启动器（`MSBOOST-Launcher.exe`、`msboostctl`、自编 `ProxyBridgeCore.dll` 补丁 P6）
 > 代码基准：启动器 `8b283d5`（v1.2.1）；内嵌 mieru v3.39.0；分流核心 ProxyBridge v4.1.0（已有补丁 P1、P4、P5；文中 ProxyBridge 行号均按子模块原文 `third_party/ProxyBridge/Windows/src/` 计算，与 `.cache/core-src/` 已打补丁后的行号略有偏移）
-> 状态：阶段一至三已实施（分支 `feat/clash-fakeip`）；DLL 的 MSVC 编译由 CI 完成，阶段四真机验收待做
+> 状态：阶段一至三已实施（分支 `feat/clash-fakeip`，PR #13）；CI 的 MSVC 编译无警告；2026-12-07 两轮真机测试通过核心场景（见第 9 节末），其余验收项待做
 
 ## 1. 问题背景与结论
 
@@ -348,15 +348,15 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 lo
 ### 单元测试与构建（CI 可执行）
 - [x] `go test ./...` 全部通过（覆盖 Fake-IP 识别 `198.18.0.0/15` 与 `fc00::/7`、DoH 阶梯回退与 IPv6 固定拨号、A/AAAA 双栈与不可达 IPv6 排序、入口解析 Fake-IP 切换与 DoH 全失败回退、本地 UDP DNS 缓存/TTL 扣减/singleflight/EDNS0 截断/回退原 DNS、控制器启停/双端刷缓存/回滚/旧 DLL 降级、漏网 Fake-IP 诊断统计）
 - [x] `scripts/prepare-core-src.ps1` 补丁正反向检查通过
-- [ ] `scripts/build-core.ps1` 编译 `ProxyBridgeCore.dll` 无警告无错误（本机无 MSVC，已用 gcc `-Wall -Wextra` 做语法检查，只剩上游原有的一处未用变量警告；以 CI 为准）
+- [x] `scripts/build-core.ps1` 编译 `ProxyBridgeCore.dll` 无警告无错误（PR #13 的 CI：MSVC 应用 0001–0004 后全部源文件无警告）
 
 ### 真机验收（Clash 软路由 Fake-IP 环境，不加任何 `fake-ip-filter`）
 - [ ] **问题 1 — 域名入口（IPv4）**：导入入口为域名的配置，不开启加速点“网络检测”，“到中转服务器延迟”显示真实公网 IPv4 而非 `198.18.x.x`；日志记录已通过 DoH 绕过 Fake-IP；开始加速成功建立隧道
-- [ ] **问题 1 — 域名入口（IPv6）**：导入入口为 IPv6 域名的配置，通过 IPv4 DoH（`223.5.5.5`）及 IPv6 DoH 均能解析出真实 IPv6 入口，入口测速和加速正常
+- [x] **问题 1 — 域名入口（IPv6）**：导入入口为 IPv6 域名的配置，通过 IPv4 DoH（`223.5.5.5`）及 IPv6 DoH 均能解析出真实 IPv6 入口，入口测速和加速正常（实测：`dmit1v6.msboost.de` 本机 DNS 给 `198.18.27.186`，DoH 得到真实 IPv6，入口 155 ms，加速正常；未分别验证 IPv4 与 IPv6 两类 DoH 服务器）
 - [ ] **问题 1 — 软路由 53 端口劫持验证**：软路由开启 DNS 劫持时，网络检测的“公共 DNS 对照”与入口解析均不受劫持影响，返回真实 IP
 - [ ] **问题 2 — 加速中域名解析验证**：未加速时 `nslookup x-csauth.ngs.nexon.com` 返回 `198.18.x.x`；点击“开始加速”后，再查 `us-sso.nexon.io`、`x-csauth.ngs.nexon.com`、`config.na.nexon.com` 均直接返回真实公网 IP（且“网络检测”本机 DNS 一项显示正常）
 - [ ] **问题 2 — 非游戏流量零干扰验证**：加速期间，电脑浏览器查 `youtube.com` / `google.com` 仍从软路由拿到 `198.18.x.x`，科学上网与国内直连完全正常
-- [ ] **问题 2 — MapleStory 实机验证**：先开 MSBOOST 加速，再打开 Nexon Launcher / Steam 与 MapleStory，登录、选服、进图、换频道、挂机 30 分钟以上不触发反作弊强退；诊断包日志中无游戏进程访问 `198.18.x.x` 记录（若有则核对漏网域名）
+- [ ] **问题 2 — MapleStory 实机验证**：先开 MSBOOST 加速，再打开 Nexon Launcher / Steam 与 MapleStory，登录、选服、进图、换频道、挂机 30 分钟以上不触发反作弊强退；诊断包日志中无游戏进程访问 `198.18.x.x` 记录（若有则核对漏网域名）（部分完成：登录并进入频道服务器，游戏连接全是真实地址、无反作弊强退；30 分钟挂机待测）
 - [ ] **停止与异常退出验证**：停止加速或强杀进程后，Windows DNS 解析立刻恢复原状，无端口/规则/注册表残留
 - [ ] **无 Clash 普通网络回归**：在不使用软路由/代理的普通家庭网络下，入口解析沿用系统 DNS，游戏登录与延迟表现与 v1.2.1 一致
 
@@ -385,4 +385,16 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 lo
 - **防环路**：除 P6 按实时 PID 放行启动器自己的转发外，Go 侧还记着转发所用的本地端口，万一转发被送回本地 DNS 服务就直接丢弃并计数。
 - **诊断日志**：启动器经节点发出的隧道 DoH（`1.1.1.1:443`、`8.8.8.8:443`）不计入游戏连接，汇总时单独说明条数。
 - **DoH 客户端**：每个服务器的 HTTP 传输各用一份 `tls.Config` 副本（`net/http` 配置 HTTP/2 时会改写它，共用一份在竞态检测下会报数据竞争）。
-- **验证情况**：`go vet ./...`、`go test ./...`（`internal/dnsx` 另跑了 `-race`）、前端 `tsc --noEmit` 通过；补丁经 `prepare-core-src.ps1` 应用与反向检查通过。尚未在真实 Clash 软路由环境实测，MSVC 编译以 CI 结果为准。
+- **验证情况**：`go vet ./...`、`go test ./...`（`internal/dnsx` 另跑了 `-race`）、前端 `tsc --noEmit` 通过；补丁经 `prepare-core-src.ps1` 应用与反向检查通过；PR #13 的 CI 中 MSVC 编译无警告。
+- **只对官服进程告警 Fake-IP**：诊断日志只在官服进程（游戏进程名单中去掉私服客户端，见 `profiles.IsOfficialProcess`）连到 Fake-IP 时标记并汇总“可能被反作弊关闭”。私服客户端（`MapleRoyals.exe`、`mr.dll`、`MapleLegends.exe`、`DreamMS.exe`）和加速项（Discord、Steam）的域名本来就不在接管名单内，也不受 Nexon 反作弊监控，不再误报；节点请求只有地址、没有进程名，某个 Fake-IP 若只被这些程序连过，同样不计入。
+
+### 真机测试（2026-12-07，构建 `dev-4a57865`）
+
+环境：Clash 软路由 Fake-IP（`192.168.11.1`），本机另开系统代理 `127.0.0.1:7897`；节点 `LAX-DMIT-IPV6`，入口为 IPv6 域名；游戏为 GMS（Nexon Launcher）。
+
+| 轮次 | 软路由 | 结果 |
+| --- | --- | --- |
+| 09:50（UDP） | 仍残留 Nexon 的 `fake-ip-filter` | 入口 `198.18.0.68` → DoH 真实 IPv6；接管 36 次查询（直连 DoH 30、缓存 5、合并 1，失败 0）；游戏登录、进频道，连接全为真实地址，用户自行关闭游戏。`MapleLegends.exe` 连私服 `ml.netcat.be` 得到 Fake-IP，触发了本不该有的反作弊告警（已修） |
+| 10:17（TCP） | 已移除全部 Nexon 过滤规则；未加速时检测显示 4 个游戏域名全是 Fake-IP | 入口 `198.18.27.186` → DoH 真实 IPv6；接管 24 次查询（直连 DoH 23、缓存 1，失败 0）；登录服 `login-mscw`、反作弊 `x-csauth`、`us-sso`、`ccu-edge` 和频道服务器均为真实地址，无 Fake-IP 记录，无强退；停止加速后本机 DNS 立即恢复为软路由的 Fake-IP |
+
+未覆盖：IPv4 域名入口、DNS 劫持、非游戏流量零干扰、30 分钟挂机、无 Clash 网络回归。
