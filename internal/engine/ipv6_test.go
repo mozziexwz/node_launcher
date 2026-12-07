@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -13,24 +14,51 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// freeIPv6Port finds a port free for both TCP and UDP on [::1].
+// freeIPv6Port finds a port free for both TCP and UDP on [::1]. The system
+// picks a port for one protocol and the other is tried on it, alternating
+// which goes first, because Windows can reserve port ranges for one protocol
+// only. If no port works the test is skipped: it checks the core's IPv6 dial,
+// not the machine's port table, and the CI runner once had no such port in
+// 20 TCP-first tries.
 func freeIPv6Port(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 20; i++ {
-		ln, err := net.Listen("tcp6", "[::1]:0")
+	var last error
+	for i := 0; i < 50; i++ {
+		first, second := "tcp6", "udp6"
+		if i%2 == 1 {
+			first, second = second, first
+		}
+		port, c, err := bindIPv6(first, 0)
 		if err != nil {
 			t.Skipf("IPv6 loopback unavailable: %v", err)
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		pc, err := net.ListenPacket("udp6", probe.HostPort("::1", port))
-		ln.Close()
+		_, c2, err := bindIPv6(second, port)
+		c.Close()
 		if err == nil {
-			pc.Close()
+			c2.Close()
 			return port
 		}
+		last = fmt.Errorf("%s port %d: %w", second, port, err)
 	}
-	t.Fatal("no port free for both TCP and UDP on [::1]")
+	t.Skipf("no port free for both TCP and UDP on [::1]; last try: %v", last)
 	return 0
+}
+
+// bindIPv6 binds a TCP or UDP socket on [::1]; port 0 lets the system pick.
+func bindIPv6(network string, port int) (int, io.Closer, error) {
+	addr := probe.HostPort("::1", port)
+	if network == "tcp6" {
+		ln, err := net.Listen(network, addr)
+		if err != nil {
+			return 0, nil, err
+		}
+		return ln.Addr().(*net.TCPAddr).Port, ln, nil
+	}
+	pc, err := net.ListenPacket(network, addr)
+	if err != nil {
+		return 0, nil, err
+	}
+	return pc.LocalAddr().(*net.UDPAddr).Port, pc, nil
 }
 
 // echoNode is a mieru server on [::1] that accepts every request and echoes
