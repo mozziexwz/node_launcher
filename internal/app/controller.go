@@ -84,6 +84,8 @@ type System interface {
 	// FlushDNSCache empties the Windows DNS client cache.
 	FlushDNSCache() error
 	Conflicts() []Conflict
+	// EnsureFirewallRule verifies the inbound allow, or reports that MpsSvc is inactive.
+	EnsureFirewallRule() (bool, error)
 	RunningProcesses(names []string) []string
 	// StopDriver stops the packet driver service and reports its state.
 	StopDriver() (string, error)
@@ -584,6 +586,13 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	if err := c.deps.Checks.missingIPv6(cfg.Profile); err != nil {
 		return nil, nil, err
 	}
+	ensured, err := sys.EnsureFirewallRule()
+	if err != nil {
+		return nil, nil, fmt.Errorf("无法确保 MSBOOST 防火墙入站放行规则：%w", err)
+	}
+	if !ensured {
+		c.log.Printf(logx.App, "Windows 防火墙服务未运行，已跳过入站放行规则设置")
+	}
 	if pw := cfg.Profile.GetUser().GetPassword(); pw != "" {
 		c.log.AddSecret(pw)
 		secrets = append(secrets, pw)
@@ -969,6 +978,9 @@ func (c *Controller) FixConflict(fix string) ([]string, error) {
 	c.mu.Unlock()
 	if !idle {
 		return nil, ErrRunning
+	}
+	if !c.deps.System.Elevated() {
+		return nil, errors.New("需要以管理员身份运行 MSBOOST 启动器才能处理冲突")
 	}
 	report, err := c.deps.System.FixConflict(fix)
 	for _, line := range report {
