@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ func TestConflicts(t *testing.T) {
 		{"netch is only a warning", ConflictInputs{RunningProcesses: []string{"netch.EXE"}}, []string{"Netch"}, false},
 		{"port held by something else", ConflictInputs{ProxyBridgeServiceState: "NOT_INSTALLED", RelayPortsBusy: []string{"TCP 34010（::）"}},
 			[]string{"端口被占用"}, true},
+		{"firewall block", ConflictInputs{FirewallBlocked: true}, []string{"Windows 防火墙存在阻止 MSBOOST 启动器入站的规则"}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -43,7 +45,90 @@ func TestConflicts(t *testing.T) {
 			if blocking != c.blocking {
 				t.Errorf("blocking = %v, want %v", blocking, c.blocking)
 			}
+			if c.in.FirewallBlocked && got[0].Fix != FixFirewallBlock {
+				t.Errorf("fix = %q, want %q", got[0].Fix, FixFirewallBlock)
+			}
 		})
+	}
+}
+
+func TestIsBlockedInboundFirewallRule(t *testing.T) {
+	const exe = `C:\Program Files\MSBOOST\测试=启动器.exe`
+	const matching = `v2.33|Action=Block|Active=TRUE|Dir=In|Protocol=6|App=c:\program files\msboost\测试=启动器.EXE|Name=MSBOOST|Defer=User|`
+	t.Setenv("MSBOOST_TEST_PROGRAM_FILES", `C:\Program Files`)
+	for _, tc := range []struct {
+		name, rule string
+		want       bool
+	}{
+		{"enabled inbound block with case-insensitive path", matching, true},
+		{"expanded program path", strings.Replace(matching, `c:\program files`, `%MSBOOST_TEST_PROGRAM_FILES%`, 1), true},
+		{"disabled", strings.Replace(matching, "Active=TRUE", "Active=FALSE", 1), false},
+		{"outbound", strings.Replace(matching, "Dir=In", "Dir=Out", 1), false},
+		{"allow", strings.Replace(matching, "Action=Block", "Action=Allow", 1), false},
+		{"other executable with the same rule name", strings.Replace(matching, "启动器.EXE", "启动器-old.EXE", 1), false},
+		{"no app filter", `v2.33|Action=Block|Active=TRUE|Dir=In|Name=MSBOOST|`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseFirewallRule(tc.rule).blocksInbound(exe); got != tc.want {
+				t.Errorf("blocksInbound() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirewallRuleAllowsRelay(t *testing.T) {
+	const valid = `v2.33|Action=Allow|Active=TRUE|Dir=In|App=C:\Program Files\MSBOOST\启动器.exe|Name=MSBOOST relay aabbccdd|`
+	for _, tc := range []struct {
+		name, rule string
+		want       bool
+	}{
+		{"all profiles implicit", valid, true},
+		{"all profiles listed", valid + "Profile=Domain|Profile=Public|Profile=Private|Protocol=256|", true},
+		{"private only", valid + "Profile=Private|", false},
+		{"public only", valid + "Profile=Public|", false},
+		{"disabled", strings.Replace(valid, "Active=TRUE", "Active=FALSE", 1), false},
+		{"outbound", strings.Replace(valid, "Dir=In", "Dir=Out", 1), false},
+		{"block", strings.Replace(valid, "Action=Allow", "Action=Block", 1), false},
+		{"TCP only", valid + "Protocol=6|", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseFirewallRule(tc.rule).allowsRelay(); got != tc.want {
+				t.Errorf("allowsRelay() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRelayFirewallRulesRetainOriginalStaleApps(t *testing.T) {
+	const name = "MSBOOST relay aabbccdd"
+	const exePath = `C:\Program Files\MSBOOST\启动器.exe`
+	const envPath = `%MSBOOST_TEST_RULE_ROOT%\MSBOOST\启动器.exe`
+	t.Setenv("MSBOOST_TEST_RULE_ROOT", `C:\Program Files`)
+
+	var state relayFirewallRules
+	for _, rule := range []firewallRule{
+		{name: name, app: envPath, direction: "In", action: "Allow"},
+		{name: name, app: envPath, direction: "Out", action: "Allow", enabled: true},
+		{name: name, app: exePath, direction: "In", action: "Allow", enabled: true, restrictedProfiles: true, profiles: profilePrivate},
+		{name: name, app: exePath, direction: "In", action: "Allow", enabled: true},
+		{name: "Other name", app: exePath},
+		{name: name, app: `%MSBOOST_TEST_RULE_ROOT%\MSBOOST\other.exe`},
+	} {
+		state.inspect(rule, name, exePath)
+	}
+	if want := []string{envPath, exePath}; !state.valid || !slices.Equal(state.staleApps, want) {
+		t.Fatalf("relay state = %+v, want valid and stale App values %q", state, want)
+	}
+}
+
+func TestFirewallCommandOutputEncoding(t *testing.T) {
+	const want = "拒绝访问。"
+	if got := decodeCommandOutput([]byte(want)); got != want {
+		t.Errorf("UTF-8 command output = %q, want %q", got, want)
+	}
+	const gbk = "\xbe\xdc\xbe\xf8\xb7\xc3\xce\xca\xa1\xa3"
+	if got, err := decodeCodePage([]byte(gbk), 936); err != nil || got != want {
+		t.Errorf("CP936 command output = %q, %v, want %q", got, err, want)
 	}
 }
 

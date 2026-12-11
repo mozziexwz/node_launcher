@@ -170,6 +170,14 @@ func (windowsSystem) Elevated() bool { return winsys.IsElevated() }
 
 func (windowsSystem) FlushDNSCache() error { return winsys.FlushDNSCache() }
 
+func (windowsSystem) EnsureFirewallRule() (bool, error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, fmt.Errorf("无法确定启动器路径：%w", err)
+	}
+	return winsys.EnsureFirewallRule(redirector.FirewallRuleNames(exePath)[0], exePath)
+}
+
 func (windowsSystem) DriverUnloading() bool {
 	return redirector.ServiceUnloading(redirector.WinDivertService)
 }
@@ -177,10 +185,13 @@ func (windowsSystem) DriverUnloading() bool {
 func (windowsSystem) Conflicts() []Conflict {
 	state, _ := redirector.ServiceState(redirector.ProxyBridgeService)
 	running, _ := winsys.RunningMatches(winsys.ConflictingPrograms())
+	exePath, _ := os.Executable()
+	blockedRules, _ := winsys.BlockedInboundFirewallRules(exePath)
 	found := winsys.Conflicts(winsys.ConflictInputs{
 		ProxyBridgeServiceState: state,
 		RelayPortsBusy:          redirector.RelayPortConflicts(),
 		RunningProcesses:        running,
+		FirewallBlocked:         len(blockedRules) > 0,
 	})
 	out := make([]Conflict, len(found))
 	for i, f := range found {
@@ -189,9 +200,30 @@ func (windowsSystem) Conflicts() []Conflict {
 	return out
 }
 
-// FixConflict ends the official ProxyBridge app and stops its service; they
-// hold the relay ports and the packet driver the launcher needs.
+// FixConflict resolves either a local firewall block or an active ProxyBridge.
 func (windowsSystem) FixConflict(fix string) ([]string, error) {
+	if fix == winsys.FixFirewallBlock {
+		const skipped = "Windows 防火墙服务未运行，已跳过防火墙规则修复"
+		if winsys.FirewallServiceInactive() {
+			return []string{skipped}, nil
+		}
+		exePath, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("无法确定启动器路径：%w", err)
+		}
+		if err := winsys.RemoveBlockedInboundFirewallRules(exePath); err != nil {
+			return nil, err
+		}
+		ensured, err := winsys.EnsureFirewallRule(redirector.FirewallRuleNames(exePath)[0], exePath)
+		if err == nil && !ensured {
+			return []string{skipped}, nil
+		}
+		report := []string{"已清除 MSBOOST 启动器的入站阻止规则"}
+		if err == nil {
+			report = append(report, "已确认 MSBOOST 启动器的入站放行规则")
+		}
+		return report, err
+	}
 	if fix != winsys.FixProxyBridge {
 		return nil, fmt.Errorf("未知的冲突处理方式：%q", fix)
 	}
@@ -241,25 +273,28 @@ func (windowsSystem) Cleanup(exePath string) []string {
 	default:
 		report = append(report, "驱动状态："+state)
 	}
-	// Our patched core names its rule "MSBOOST relay <path hash>"; a portable
-	// copy moved between folders leaves one rule per folder, so remove them
-	// all. The official core's name is only removed for this executable.
-	removed, err := winsys.DeleteFirewallRulesWithPrefix(redirector.RulePrefixPatched + " ")
-	if err != nil {
-		report = append(report, err.Error())
-	}
-	for _, name := range removed {
-		report = append(report, "已删除防火墙规则 "+name)
-	}
-	official := redirector.FirewallRuleNames(exePath)[1]
-	deleted, officialErr := winsys.DeleteFirewallRule(official)
-	if officialErr != nil {
-		report = append(report, officialErr.Error())
-	} else if deleted {
-		report = append(report, "已删除防火墙规则 "+official)
-	}
-	if err == nil && officialErr == nil && len(removed) == 0 && !deleted {
-		report = append(report, "没有残留的防火墙规则")
+	if winsys.FirewallServiceInactive() {
+		report = append(report, "Windows 防火墙服务未运行，已跳过防火墙规则清理")
+	} else {
+		// Portable copies can leave one patched rule per folder. The official
+		// core's rule is only removed for this executable.
+		removed, err := winsys.DeleteFirewallRulesWithPrefix(redirector.RulePrefixPatched + " ")
+		if err != nil {
+			report = append(report, err.Error())
+		}
+		for _, name := range removed {
+			report = append(report, "已删除防火墙规则 "+name)
+		}
+		official := redirector.FirewallRuleNames(exePath)[1]
+		deleted, officialErr := winsys.DeleteFirewallRule(official)
+		if officialErr != nil {
+			report = append(report, officialErr.Error())
+		} else if deleted {
+			report = append(report, "已删除防火墙规则 "+official)
+		}
+		if err == nil && officialErr == nil && len(removed) == 0 && !deleted {
+			report = append(report, "没有残留的防火墙规则")
+		}
 	}
 	dir := winsys.ProgramDataDir()
 	if _, err := os.Stat(dir); err == nil {

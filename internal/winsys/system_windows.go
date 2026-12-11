@@ -3,26 +3,34 @@
 package winsys
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // Conflict is something that would interfere with acceleration.
 type Conflict struct {
 	Message  string
 	Blocking bool   // acceleration must not start while it remains
-	Fix      string // FixProxyBridge when the launcher can resolve it, else ""
+	Fix      string // identifies the available fix, if any
 }
 
-// FixProxyBridge names the fix that ends the ProxyBridge app and stops its
-// service.
-const FixProxyBridge = "proxybridge"
+const (
+	FixProxyBridge   = "proxybridge"
+	FixFirewallBlock = "firewall-block"
+)
 
 // ProxyBridgePrograms are the official ProxyBridge app's processes.
 var ProxyBridgePrograms = []string{"ProxyBridge.exe", "ProxyBridge_CLI.exe"}
@@ -41,6 +49,7 @@ type ConflictInputs struct {
 	ProxyBridgeServiceState string   // state of ProxyBridgeSvc, "" if unknown
 	RelayPortsBusy          []string // from redirector.RelayPortConflicts
 	RunningProcesses        []string // names of running conflicting programs
+	FirewallBlocked         bool     // enabled inbound block for the current executable
 }
 
 // conflictingPrograms intercept traffic the same way and would double-proxy
@@ -77,6 +86,13 @@ func Conflicts(in ConflictInputs) []Conflict {
 			Blocking: true,
 		})
 	}
+	if in.FirewallBlocked {
+		out = append(out, Conflict{
+			Message:  "Windows 防火墙存在阻止 MSBOOST 启动器入站的规则，会导致加速连接超时",
+			Blocking: true,
+			Fix:      FixFirewallBlock,
+		})
+	}
 	return out
 }
 
@@ -108,12 +124,331 @@ func AcquireInstance(name string) (release func(), err error) {
 	return func() { windows.CloseHandle(h) }, nil
 }
 
+var firewallRuleMu sync.Mutex // serialize inspection and repair within the launcher
+
+// FirewallServiceInactive reports whether MpsSvc is stopped or absent.
+// An unreadable service state still calls for normal firewall rule handling.
+func FirewallServiceInactive() bool {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseServiceHandle(scm)
+	name, _ := windows.UTF16PtrFromString("MpsSvc")
+	service, err := windows.OpenService(scm, name, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+	}
+	defer windows.CloseServiceHandle(service)
+	var status windows.SERVICE_STATUS
+	return windows.QueryServiceStatus(service, &status) == nil && status.CurrentState == windows.SERVICE_STOPPED
+}
+
+// EnsureFirewallRule verifies the inbound allow before any relay listener
+// starts. It returns false with no error when MpsSvc is inactive.
+func EnsureFirewallRule(name, exePath string) (bool, error) {
+	firewallRuleMu.Lock()
+	defer firewallRuleMu.Unlock()
+	if FirewallServiceInactive() {
+		return false, nil
+	}
+	if err := ensureActiveFirewallRule(name, exePath); err != nil {
+		if FirewallServiceInactive() {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func ensureActiveFirewallRule(name, exePath string) error {
+	state, err := relayFirewallRuleState(name, exePath)
+	if err != nil {
+		return err
+	}
+	if len(state.staleApps) > 0 {
+		var deleteErr error
+		for _, app := range state.staleApps {
+			// Keep the stored App spelling for deletion, including environment variables.
+			out, err := runFirewallNetsh("delete", "rule", "name="+name, "program="+app)
+			if err != nil && deleteErr == nil {
+				deleteErr = fmt.Errorf("删除旧防火墙规则 %s 失败：%w（%s）", name, err, out)
+			}
+		}
+		// Windows can resolve two different App values to the same program,
+		// so one deletion may already have removed both.
+		state, err = relayFirewallRuleState(name, exePath)
+		if err != nil {
+			return err
+		}
+		if len(state.staleApps) > 0 {
+			if deleteErr != nil {
+				return deleteErr
+			}
+			return fmt.Errorf("防火墙规则 %s 仍有失效的同名规则", name)
+		}
+	}
+	if state.valid {
+		return nil
+	}
+	out, err := runFirewallNetsh("add", "rule", "name="+name,
+		"dir=in", "action=allow", "program="+exePath, "enable=yes", "profile=any",
+		"description=Lets the MSBOOST launcher's local relay receive redirected game connections on every network profile (VPN adapters are Public).")
+	if err != nil {
+		return fmt.Errorf("添加防火墙规则 %s 失败：%w（%s）", name, err, out)
+	}
+	state, err = relayFirewallRuleState(name, exePath)
+	if err != nil {
+		return err
+	}
+	if !state.valid || len(state.staleApps) > 0 {
+		return fmt.Errorf("无法确认防火墙规则 %s 已在所有网络配置文件上放行入站", name)
+	}
+	return nil
+}
+
+func runFirewallNetsh(args ...string) (string, error) {
+	return runFirewallCommand(15*time.Second, "netsh.exe", append([]string{"advfirewall", "firewall"}, args...))
+}
+
+func runFirewallPowerShell(script string, env ...string) (string, error) {
+	const utf8Output = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+	return runFirewallCommand(30*time.Second, `WindowsPowerShell\v1.0\powershell.exe`,
+		[]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8Output + script}, env...)
+}
+
+func runFirewallCommand(timeout time.Duration, executable string, args []string, env ...string) (string, error) {
+	systemDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return "", fmt.Errorf("无法定位 Windows 系统目录：%w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(systemDir, executable), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if len(env) > 0 {
+		cmd.Env = append(cmd.Environ(), env...)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("命令执行超时：%w", ctx.Err())
+	}
+	return strings.TrimSpace(decodeCommandOutput(out)), err
+}
+
+func decodeCommandOutput(out []byte) string {
+	if utf8.Valid(out) {
+		return string(out)
+	}
+	const cpOEM = 1 // CP_OEMCP uses the system OEM code page, e.g. CP936.
+	if decoded, err := decodeCodePage(out, cpOEM); err == nil {
+		return decoded
+	}
+	return strings.ToValidUTF8(string(out), "�")
+}
+
+func decodeCodePage(out []byte, codePage uint32) (string, error) {
+	if len(out) == 0 {
+		return "", nil
+	}
+	size, err := windows.MultiByteToWideChar(codePage, 0, &out[0], int32(len(out)), nil, 0)
+	if err != nil {
+		return "", err
+	}
+	wide := make([]uint16, size)
+	n, err := windows.MultiByteToWideChar(codePage, 0, &out[0], int32(len(out)), &wide[0], size)
+	if err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(wide[:n]), nil
+}
+
+const firewallRulesKey = `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules`
+
+// BlockedInboundFirewallRules reads the local rule IDs for enabled inbound
+// blocks that match exePath while the firewall service is active.
+func BlockedInboundFirewallRules(exePath string) ([]string, error) {
+	if exePath == "" || FirewallServiceInactive() {
+		return nil, nil
+	}
+	var blocked []string
+	err := readFirewallRules(func(id string, rule firewallRule) {
+		if rule.blocksInbound(exePath) {
+			blocked = append(blocked, id)
+		}
+	})
+	return blocked, err
+}
+
+type relayFirewallRules struct {
+	valid     bool
+	staleApps []string
+}
+
+func (s *relayFirewallRules) inspect(rule firewallRule, name, exePath string) {
+	if !strings.EqualFold(rule.name, name) || !rule.matchesApp(exePath) {
+		return
+	}
+	if rule.allowsRelay() {
+		s.valid = true
+	} else if !slices.Contains(s.staleApps, rule.app) {
+		s.staleApps = append(s.staleApps, rule.app)
+	}
+}
+
+func relayFirewallRuleState(name, exePath string) (relayFirewallRules, error) {
+	var state relayFirewallRules
+	err := readFirewallRules(func(_ string, rule firewallRule) {
+		state.inspect(rule, name, exePath)
+	})
+	return state, err
+}
+
+func readFirewallRules(visit func(id string, rule firewallRule)) error {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, firewallRulesKey, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("无法读取 Windows 防火墙规则：%w", err)
+	}
+	defer key.Close()
+	names, err := key.ReadValueNames(0)
+	if err != nil {
+		return fmt.Errorf("无法列出 Windows 防火墙规则：%w", err)
+	}
+	for _, id := range names {
+		value, _, err := key.GetStringValue(id)
+		if errors.Is(err, registry.ErrNotExist) || errors.Is(err, registry.ErrUnexpectedType) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("无法读取 Windows 防火墙规则 %q：%w", id, err)
+		}
+		visit(id, parseFirewallRule(value))
+	}
+	return nil
+}
+
+type firewallRule struct {
+	name, app, direction, action, protocol string
+	enabled, restrictedProfiles            bool
+	profiles                               uint8
+}
+
+const (
+	profileDomain uint8 = 1 << iota
+	profilePrivate
+	profilePublic
+	profileAll = profileDomain | profilePrivate | profilePublic
+)
+
+func parseFirewallRule(raw string) firewallRule {
+	var rule firewallRule
+	for field := range strings.SplitSeq(raw, "|") {
+		name, value, _ := strings.Cut(field, "=")
+		switch name {
+		case "Active":
+			rule.enabled = strings.EqualFold(value, "TRUE")
+		case "Dir":
+			rule.direction = value
+		case "Action":
+			rule.action = value
+		case "App":
+			rule.app = value
+		case "Name":
+			rule.name = value
+		case "Protocol":
+			rule.protocol = value
+		case "Profile":
+			rule.restrictedProfiles = true
+			switch strings.ToLower(value) {
+			case "domain":
+				rule.profiles |= profileDomain
+			case "private":
+				rule.profiles |= profilePrivate
+			case "public":
+				rule.profiles |= profilePublic
+			case "any":
+				rule.profiles |= profileAll
+			}
+		}
+	}
+	return rule
+}
+
+func (r firewallRule) matchesApp(exePath string) bool {
+	if r.app == "" || exePath == "" {
+		return false
+	}
+	if strings.EqualFold(r.app, exePath) {
+		return true
+	}
+	if strings.Contains(r.app, "%") {
+		expanded, err := registry.ExpandString(r.app)
+		return err == nil && strings.EqualFold(expanded, exePath)
+	}
+	return false
+}
+
+func (r firewallRule) allowsRelay() bool {
+	// The registry omits Profile and Protocol when the rule covers all of them.
+	return r.enabled && strings.EqualFold(r.direction, "In") && strings.EqualFold(r.action, "Allow") &&
+		(!r.restrictedProfiles || r.profiles == profileAll) &&
+		(r.protocol == "" || r.protocol == "256" || strings.EqualFold(r.protocol, "Any"))
+}
+
+func (r firewallRule) blocksInbound(exePath string) bool {
+	return r.enabled && strings.EqualFold(r.direction, "In") && strings.EqualFold(r.action, "Block") && r.matchesApp(exePath)
+}
+
+// RemoveBlockedInboundFirewallRules deletes local blocks by rule ID through
+// Windows Firewall. Display names can be shared by unrelated rules.
+func RemoveBlockedInboundFirewallRules(exePath string) error {
+	ids, err := BlockedInboundFirewallRules(exePath)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	encodedIDs, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	// Recheck the application and rule properties in case the rule changed
+	// since the registry read. Pass the IDs as data and compare them literally.
+	const script = `
+$ErrorActionPreference = 'Stop'
+$ids = ConvertFrom-Json -InputObject $env:MSBOOST_FIREWALL_RULE_IDS
+Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object {
+    $ids -contains $_.Name -and $_.Enabled -eq 'True' -and
+    $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block'
+} | ForEach-Object {
+    $rule = $_
+    $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule
+    $program = [Environment]::ExpandEnvironmentVariables([string]$app.Program)
+    if ([string]::Equals($program, $env:MSBOOST_FIREWALL_EXE, [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-NetFirewallRule -InputObject $rule
+    }
+}`
+	if out, err := runFirewallPowerShell(script, "MSBOOST_FIREWALL_RULE_IDS="+string(encodedIDs), "MSBOOST_FIREWALL_EXE="+exePath); err != nil {
+		if FirewallServiceInactive() {
+			return nil
+		}
+		return fmt.Errorf("删除防火墙阻止规则失败：%w（%s）", err, out)
+	}
+	remaining, err := BlockedInboundFirewallRules(exePath)
+	if err != nil {
+		return err
+	}
+	if len(remaining) > 0 {
+		return fmt.Errorf("Windows 防火墙仍有 %d 条针对启动器的入站阻止规则", len(remaining))
+	}
+	return nil
+}
+
 // DeleteFirewallRule removes an inbound rule by name with netsh (needs
 // elevation). A rule that does not exist is not an error.
 func DeleteFirewallRule(name string) (deleted bool, err error) {
-	cmd := exec.Command("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name="+name)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := cmd.CombinedOutput()
+	out, err := runFirewallNetsh("delete", "rule", "name="+name)
 	if err == nil {
 		return true, nil
 	}
@@ -122,7 +457,7 @@ func DeleteFirewallRule(name string) (deleted bool, err error) {
 		// netsh exits 1 with "No rules match the specified criteria."
 		return false, nil
 	}
-	return false, fmt.Errorf("删除防火墙规则失败：%v（%s）", err, strings.TrimSpace(string(out)))
+	return false, fmt.Errorf("删除防火墙规则失败：%w（%s）", err, out)
 }
 
 // DeleteFirewallRulesWithPrefix removes every rule whose display name starts
@@ -136,12 +471,10 @@ func DeleteFirewallRulesWithPrefix(prefix string) ([]string, error) {
 	// the script with a non-zero exit code.
 	script := "Get-NetFirewallRule -DisplayName '" + prefix + "*' -ErrorAction SilentlyContinue | " +
 		"ForEach-Object { $_ | Remove-NetFirewallRule -ErrorAction Stop; $_.DisplayName }"
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := cmd.CombinedOutput()
-	names, rest := parseRuleNames(string(out), prefix)
+	out, err := runFirewallPowerShell(script)
+	names, rest := parseRuleNames(out, prefix)
 	if err != nil {
-		return names, fmt.Errorf("删除防火墙规则失败：%v（%s）", err, rest)
+		return names, fmt.Errorf("删除防火墙规则失败：%w（%s）", err, rest)
 	}
 	return names, nil
 }

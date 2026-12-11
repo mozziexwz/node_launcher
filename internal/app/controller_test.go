@@ -224,14 +224,22 @@ func (r *fakeRedirector) snapshot() ([]string, int, int) {
 }
 
 type fakeSystem struct {
-	elevated    bool
-	conflicts   []Conflict
-	running     []string
-	driverStops int
-	cleanups    int
-	unloading   int // DriverUnloading answers true this many times; -1 forever
-	flushes     int
-	mu          sync.Mutex
+	elevated       bool
+	conflicts      []Conflict
+	ensureFirewall func() (bool, error)
+	running        []string
+	driverStops    int
+	cleanups       int
+	unloading      int // DriverUnloading answers true this many times; -1 forever
+	flushes        int
+	mu             sync.Mutex
+}
+
+func (s *fakeSystem) EnsureFirewallRule() (bool, error) {
+	if s.ensureFirewall != nil {
+		return s.ensureFirewall()
+	}
+	return true, nil
 }
 
 func (s *fakeSystem) FlushDNSCache() error {
@@ -517,6 +525,57 @@ func logText(h *harness) string {
 		lines = append(lines, e.Text)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func TestFirewallRuleIsRequiredBeforeListeners(t *testing.T) {
+	h := newHarness(t, nil)
+	refused := errors.New("firewall rule was refused")
+	attempts := 0
+	h.sys.ensureFirewall = func() (bool, error) {
+		attempts++
+		if attempts == 1 {
+			return false, refused
+		}
+		return true, nil
+	}
+	startDNS := h.c.deps.StartDNS
+	h.c.deps.StartDNS = func(cfg dnsx.ServerConfig) (DNSServer, error) {
+		if attempts != 2 {
+			t.Errorf("started DNS before firewall setup succeeded (attempts %d)", attempts)
+		}
+		return startDNS(cfg)
+	}
+	h.c.Preflight()
+	if attempts != 0 {
+		t.Fatal("preflight tried to install the firewall rule")
+	}
+	if _, err := h.c.Start(); !errors.Is(err, refused) {
+		t.Fatalf("Start error = %v, want %v", err, refused)
+	}
+	if calls, _, _ := h.red.snapshot(); len(h.dns) != 0 || len(calls) != 0 {
+		t.Fatalf("firewall setup failed but %d DNS servers started and redirector calls were %v", len(h.dns), calls)
+	}
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartWithFirewallServiceInactive(t *testing.T) {
+	h := newHarness(t, nil)
+	h.sys.ensureFirewall = func() (bool, error) { return false, nil }
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer h.c.Stop()
+	if len(h.dns) != 1 || h.c.Status().State != StateRunning {
+		t.Fatal("acceleration and DNS takeover must start with MpsSvc inactive")
+	}
+	if !strings.Contains(logText(h), "Windows 防火墙服务未运行，已跳过入站放行规则设置") {
+		t.Fatal("the firewall service skip was not logged")
+	}
 }
 
 func TestStartTakesOverGameDNS(t *testing.T) {
@@ -1334,6 +1393,18 @@ func TestFixConflictOnlyWhileIdle(t *testing.T) {
 	defer h.c.Stop()
 	if _, err := h.c.FixConflict("proxybridge"); !errors.Is(err, ErrRunning) {
 		t.Fatalf("fix while running: %v", err)
+	}
+}
+
+func TestFixConflictRequiresElevation(t *testing.T) {
+	h := newHarness(t, nil)
+	h.sys.elevated = false
+	h.sys.conflicts = []Conflict{{Blocking: true, Fix: "proxybridge"}}
+	if _, err := h.c.FixConflict("proxybridge"); err == nil || !strings.Contains(err.Error(), "管理员") {
+		t.Fatalf("fix without elevation returned %v", err)
+	}
+	if len(h.sys.conflicts) != 1 {
+		t.Fatal("the repair reached the system without elevation")
 	}
 }
 

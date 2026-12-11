@@ -5,6 +5,7 @@ import {canCheck, CheckState, checkLabel, shortResult} from './Check'
 
 const fixLabels: Record<string, string> = {
     proxybridge: '停止 ProxyBridge',
+    'firewall-block': '移除防火墙阻止规则',
 }
 
 const stateText = {
@@ -106,7 +107,7 @@ export function Home(props: {
     }
 
     const fixConflict = async (fix: string) => {
-        if (!await props.confirm('停止 ProxyBridge',
+        if (fix === 'proxybridge' && !await props.confirm('停止 ProxyBridge',
             'MSBOOST 会让 ProxyBridge 退出（和它托盘菜单里的“退出”一样），并停止它的后台服务（ProxyBridgeSvc）。' +
             '如果它设置了开机启动，下次开机还会运行；不再使用的话，建议卸载 ProxyBridge。确定继续吗？', '停止', true)) {
             return
@@ -127,7 +128,7 @@ export function Home(props: {
     // One button per fix, even when two conflicts share it.
     const fixShown = new Set<string>()
     const fixAction = (fix: string) => {
-        if (!fix || fixShown.has(fix) || busy) return undefined
+        if (!o.elevated || !fix || fixShown.has(fix) || busy) return undefined
         fixShown.add(fix)
         return {label: fixLabels[fix] ?? '自动处理', onClick: () => fixConflict(fix), busy: fixing === fix}
     }
