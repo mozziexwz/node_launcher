@@ -161,8 +161,9 @@ func EnvironmentLines() []string {
 	}
 	return append(lines, snap.Lines()...)
 }
-func (a coreAdapter) Start() bool { return a.core.Start() }
-func (a coreAdapter) Stop() bool  { return a.core.Stop() }
+func (a coreAdapter) Start() bool            { return a.core.Start() }
+func (a coreAdapter) RelayStartError() error { return a.core.RelayStartError() }
+func (a coreAdapter) Stop() bool             { return a.core.Stop() }
 
 type windowsSystem struct{}
 

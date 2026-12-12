@@ -49,6 +49,7 @@ type fakeRedirector struct {
 	failRuleCall int // 1-based AddProxyRule call that fails; 0 = never
 	ruleCalls    int
 	startFails   bool
+	relayErr     error
 	rules        map[uint32]string
 	proxies      map[uint32]bool
 
@@ -176,8 +177,10 @@ func (r *fakeRedirector) Start() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record("start")
-	return !r.startFails
+	return !r.startFails && r.relayErr == nil
 }
+
+func (r *fakeRedirector) RelayStartError() error { return r.relayErr }
 
 func (r *fakeRedirector) Stop() bool { r.mu.Lock(); r.record("stop"); r.mu.Unlock(); return true }
 
@@ -227,6 +230,7 @@ type fakeSystem struct {
 	elevated       bool
 	conflicts      []Conflict
 	ensureFirewall func() (bool, error)
+	maintenance    func()
 	running        []string
 	driverStops    int
 	cleanups       int
@@ -288,8 +292,17 @@ func (s *fakeSystem) Elevated() bool                     { return s.elevated }
 func (s *fakeSystem) Conflicts() []Conflict              { return s.conflicts }
 func (s *fakeSystem) RunningProcesses([]string) []string { return s.running }
 func (s *fakeSystem) StopDriver() (string, error)        { s.driverStops++; return "STOPPED", nil }
-func (s *fakeSystem) Cleanup(string) []string            { s.cleanups++; return []string{"done"} }
+func (s *fakeSystem) Cleanup(string) []string {
+	if s.maintenance != nil {
+		s.maintenance()
+	}
+	s.cleanups++
+	return []string{"done"}
+}
 func (s *fakeSystem) FixConflict(fix string) ([]string, error) {
+	if s.maintenance != nil {
+		s.maintenance()
+	}
 	if fix != "proxybridge" {
 		return nil, errors.New("unknown fix")
 	}
@@ -651,10 +664,18 @@ func TestStartGoesOnWhenDNSServerFails(t *testing.T) {
 	h.c.Stop()
 }
 
-func TestFailedStartUndoesDNSTakeover(t *testing.T) {
-	h := newHarness(t, func(h *harness) { h.red.startFails = true })
-	if _, err := h.c.Start(); err == nil {
-		t.Fatal("start succeeded")
+func TestRelayFailureRollsBackAndAllowsRetry(t *testing.T) {
+	want := errors.New("TCP 34010 bind failed (10013)")
+	h := newHarness(t, func(h *harness) { h.red.relayErr = want })
+	if _, err := h.c.Start(); !errors.Is(err, want) {
+		t.Fatalf("start error = %v, want %v", err, want)
+	}
+	if st := h.c.Status(); st.State != StateIdle || st.LastError != want.Error() {
+		t.Fatalf("status after relay failure: %+v", st)
+	}
+	h.allEnginesClosed(t)
+	if _, rules, proxies := h.red.snapshot(); rules != 0 || proxies != 0 {
+		t.Fatalf("leftover rules=%d proxies=%d", rules, proxies)
 	}
 	if got := h.red.dnsCalls(); len(got) != 2 || !strings.HasPrefix(got[1], "0/0  ") {
 		t.Fatalf("intercept calls %q", got)
@@ -662,6 +683,11 @@ func TestFailedStartUndoesDNSTakeover(t *testing.T) {
 	if h.dns[0].closeCount() != 1 {
 		t.Fatalf("server closed %d times", h.dns[0].closeCount())
 	}
+	h.red.relayErr = nil
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.c.Shutdown()
 }
 
 func TestStartWithAddonsAndWarnings(t *testing.T) {
@@ -852,6 +878,99 @@ func TestPreflightSkipsConflictsWhileRunning(t *testing.T) {
 	}
 	if _, conflicts := h.c.Preflight(); len(conflicts) != 1 {
 		t.Fatalf("conflicts while idle: %v", conflicts)
+	}
+}
+
+func TestMaintenanceExcludesLifecycleAndOtherMaintenance(t *testing.T) {
+	for _, op := range []string{"cleanup", "fix"} {
+		t.Run(op, func(t *testing.T) {
+			h := newHarness(t, nil)
+			entered, resume := make(chan struct{}), make(chan struct{})
+			h.sys.maintenance = func() { close(entered); <-resume }
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if op == "cleanup" {
+					_, err = h.c.Cleanup("x.exe")
+				} else {
+					_, err = h.c.FixConflict("proxybridge")
+				}
+				done <- err
+			}()
+			<-entered
+			checkBusy(t, h.c)
+			close(resume)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			h.c.Shutdown()
+		})
+	}
+}
+
+func checkBusy(t *testing.T, c *Controller) {
+	t.Helper()
+	_, start := c.Start()
+	_, cleanup := c.Cleanup("x.exe")
+	_, fix := c.FixConflict("proxybridge")
+	for op, err := range map[string]error{"start": start, "stop": c.Stop(), "cleanup": cleanup, "fix": fix} {
+		if !errors.Is(err, ErrBusy) {
+			t.Errorf("%s: got %v, want ErrBusy", op, err)
+		}
+	}
+}
+
+func TestShutdownWaitsForTransition(t *testing.T) {
+	for _, state := range []State{StateStarting, StateStopping} {
+		t.Run(string(state), func(t *testing.T) {
+			h := newHarness(t, nil)
+			if state == StateStopping {
+				if _, err := h.c.Start(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entered, resume := make(chan struct{}), make(chan struct{})
+			cancel := h.c.Watch(func(s Status) {
+				if s.State == state {
+					close(entered)
+					<-resume
+				}
+			})
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				if state == StateStarting {
+					_, err := h.c.Start()
+					result <- err
+				} else {
+					result <- h.c.Stop()
+				}
+			}()
+			<-entered
+			checkBusy(t, h.c)
+			done := make(chan struct{})
+			go func() { h.c.Shutdown(); close(done) }()
+			select {
+			case <-done:
+				t.Error("shutdown returned before transition finished")
+			case <-time.After(30 * time.Millisecond):
+			}
+			close(resume)
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if st := h.c.Status(); st.State != StateIdle || h.sys.driverStops != 1 {
+				t.Fatalf("state %s, driver stops %d", st.State, h.sys.driverStops)
+			}
+			h.allEnginesClosed(t)
+			if _, err := h.c.Start(); !errors.Is(err, ErrBusy) {
+				t.Fatalf("start after shutdown: %v", err)
+			}
+		})
 	}
 }
 

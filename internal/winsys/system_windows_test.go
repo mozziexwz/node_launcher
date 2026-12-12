@@ -66,6 +66,7 @@ func TestIsBlockedInboundFirewallRule(t *testing.T) {
 		{"outbound", strings.Replace(matching, "Dir=In", "Dir=Out", 1), false},
 		{"allow", strings.Replace(matching, "Action=Block", "Action=Allow", 1), false},
 		{"other executable with the same rule name", strings.Replace(matching, "启动器.EXE", "启动器-old.EXE", 1), false},
+		{"specific port still blocks", matching + "LPort=12345|RA4=LocalSubnet|", true},
 		{"no app filter", `v2.33|Action=Block|Active=TRUE|Dir=In|Name=MSBOOST|`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,6 +119,29 @@ func TestRelayFirewallRulesRetainOriginalStaleApps(t *testing.T) {
 	}
 	if want := []string{envPath, exePath}; !state.valid || !slices.Equal(state.staleApps, want) {
 		t.Fatalf("relay state = %+v, want valid and stale App values %q", state, want)
+	}
+}
+
+func TestRelayFirewallRuleScope(t *testing.T) {
+	const name = "MSBOOST relay aabbccdd"
+	const exe = "C:\\MSBOOST\\launcher.exe"
+	const common = "v2.33|Active=TRUE|Name=" + name + "|App=" + exe + "|"
+	var state relayFirewallRules
+	for _, action := range []string{"Allow", "Block"} {
+		state.inspect(parseFirewallRule(common+"Dir=Out|Action="+action+"|"), name, exe)
+	}
+	if state.valid || len(state.staleApps) != 0 {
+		t.Fatalf("outbound rules selected for relay repair: %+v", state)
+	}
+	for _, filter := range []string{"LA4=10.0.0.1", "RA4=LocalSubnet", "LA6=::1", "RA6=LocalSubnet",
+		"LPort=80", "RPort=443", "IF={1234}", "IFType=Wireless", "Svc=other"} {
+		t.Run(filter, func(t *testing.T) {
+			var scoped relayFirewallRules
+			scoped.inspect(parseFirewallRule(common+"Dir=In|Action=Allow|"+filter+"|"), name, exe)
+			if scoped.valid || !slices.Equal(scoped.staleApps, []string{exe}) {
+				t.Fatalf("expected replacement of restricted rule: %+v", scoped)
+			}
+		})
 	}
 }
 
