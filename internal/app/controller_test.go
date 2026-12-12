@@ -49,6 +49,7 @@ type fakeRedirector struct {
 	failRuleCall int // 1-based AddProxyRule call that fails; 0 = never
 	ruleCalls    int
 	startFails   bool
+	relayErr     error
 	rules        map[uint32]string
 	proxies      map[uint32]bool
 
@@ -176,8 +177,10 @@ func (r *fakeRedirector) Start() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record("start")
-	return !r.startFails
+	return !r.startFails && r.relayErr == nil
 }
+
+func (r *fakeRedirector) RelayStartError() error { return r.relayErr }
 
 func (r *fakeRedirector) Stop() bool { r.mu.Lock(); r.record("stop"); r.mu.Unlock(); return true }
 
@@ -661,10 +664,18 @@ func TestStartGoesOnWhenDNSServerFails(t *testing.T) {
 	h.c.Stop()
 }
 
-func TestFailedStartUndoesDNSTakeover(t *testing.T) {
-	h := newHarness(t, func(h *harness) { h.red.startFails = true })
-	if _, err := h.c.Start(); err == nil {
-		t.Fatal("start succeeded")
+func TestRelayFailureRollsBackAndAllowsRetry(t *testing.T) {
+	want := errors.New("TCP 34010 bind failed (10013)")
+	h := newHarness(t, func(h *harness) { h.red.relayErr = want })
+	if _, err := h.c.Start(); !errors.Is(err, want) {
+		t.Fatalf("start error = %v, want %v", err, want)
+	}
+	if st := h.c.Status(); st.State != StateIdle || st.LastError != want.Error() {
+		t.Fatalf("status after relay failure: %+v", st)
+	}
+	h.allEnginesClosed(t)
+	if _, rules, proxies := h.red.snapshot(); rules != 0 || proxies != 0 {
+		t.Fatalf("leftover rules=%d proxies=%d", rules, proxies)
 	}
 	if got := h.red.dnsCalls(); len(got) != 2 || !strings.HasPrefix(got[1], "0/0  ") {
 		t.Fatalf("intercept calls %q", got)
@@ -672,6 +683,11 @@ func TestFailedStartUndoesDNSTakeover(t *testing.T) {
 	if h.dns[0].closeCount() != 1 {
 		t.Fatalf("server closed %d times", h.dns[0].closeCount())
 	}
+	h.red.relayErr = nil
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.c.Shutdown()
 }
 
 func TestStartWithAddonsAndWarnings(t *testing.T) {

@@ -67,6 +67,7 @@ type Redirector interface {
 	// Stop: the redirector reads the callback without a lock.
 	TraceConnections(fn func(ConnEvent)) (stop func())
 	Start() bool
+	RelayStartError() error
 	Stop() bool
 }
 
@@ -692,6 +693,9 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	stopTrace := red.TraceConnections(diag.decision)
 	undo = append(undo, stopTrace)
 	if !red.Start() {
+		if err := red.RelayStartError(); err != nil {
+			return nil, nil, err
+		}
 		if sys.DriverUnloading() {
 			return nil, nil, errDriverUnloading
 		}
