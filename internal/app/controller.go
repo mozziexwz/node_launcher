@@ -246,7 +246,7 @@ type Status struct {
 
 // Errors the UI may want to distinguish.
 var (
-	ErrBusy       = errors.New("正在启动或停止，请稍后再试")
+	ErrBusy       = errors.New("正在启动、停止或处理系统设置，请稍后再试")
 	ErrRunning    = errors.New("加速进行中，请先停止加速")
 	ErrNotRunning = errors.New("当前没有在加速")
 	ErrNoConfig   = errors.New("请先选择节点配置")
@@ -284,7 +284,11 @@ type Controller struct {
 	deps Deps
 	log  *logx.Logger
 
+	// Serialize lifecycle and maintenance across calls into the system and DLL.
+	// UI actions fail fast. Shutdown waits for the current operation to finish.
+	operation sync.Mutex
 	mu        sync.Mutex
+	quitting  bool
 	state     State
 	settings  store.Settings
 	session   *session
@@ -506,14 +510,18 @@ func (c *Controller) SetAddon(id string, on bool) error {
 // Start begins acceleration. Warnings are non-fatal findings for the user.
 // On failure every step already taken is undone in reverse order.
 func (c *Controller) Start() (warnings []string, err error) {
+	if !c.operation.TryLock() {
+		return nil, ErrBusy
+	}
+	defer c.operation.Unlock()
 	c.mu.Lock()
-	switch c.state {
-	case StateRunning:
-		c.mu.Unlock()
-		return nil, ErrRunning
-	case StateStarting, StateStopping:
+	if c.quitting {
 		c.mu.Unlock()
 		return nil, ErrBusy
+	}
+	if c.state == StateRunning {
+		c.mu.Unlock()
+		return nil, ErrRunning
 	}
 	c.state = StateStarting
 	c.lastErr = ""
@@ -867,14 +875,19 @@ func (c *Controller) redirector() (Redirector, error) {
 // Stop ends acceleration: interception first, then rules, the driver and the
 // core. Existing game connections through the node are closed.
 func (c *Controller) Stop() error {
+	if !c.operation.TryLock() {
+		return ErrBusy
+	}
+	defer c.operation.Unlock()
+	return c.stop()
+}
+
+// stop is called with operation held.
+func (c *Controller) stop() error {
 	c.mu.Lock()
-	switch c.state {
-	case StateIdle:
+	if c.state == StateIdle {
 		c.mu.Unlock()
 		return ErrNotRunning
-	case StateStarting, StateStopping:
-		c.mu.Unlock()
-		return ErrBusy
 	}
 	c.state = StateStopping
 	sess, red := c.session, c.red
@@ -933,9 +946,12 @@ func (c *Controller) Stop() error {
 
 // Shutdown stops acceleration if needed; call it before the program exits.
 func (c *Controller) Shutdown() {
-	if c.Status().State == StateRunning {
-		c.Stop()
-	}
+	c.mu.Lock()
+	c.quitting = true
+	c.mu.Unlock()
+	c.operation.Lock()
+	defer c.operation.Unlock()
+	c.stop()
 }
 
 // Preflight reports elevation and current conflicts without starting anything.
@@ -957,6 +973,10 @@ func (c *Controller) RunningGameProcesses() []string {
 // Cleanup removes what the launcher may leave on the system. It refuses to
 // run while accelerating.
 func (c *Controller) Cleanup(exePath string) ([]string, error) {
+	if !c.operation.TryLock() {
+		return nil, ErrBusy
+	}
+	defer c.operation.Unlock()
 	c.mu.Lock()
 	idle := c.state == StateIdle
 	c.mu.Unlock()
@@ -973,6 +993,10 @@ func (c *Controller) Cleanup(exePath string) ([]string, error) {
 // FixConflict resolves a conflict that the launcher can resolve itself, such
 // as stopping the official ProxyBridge. Only while idle.
 func (c *Controller) FixConflict(fix string) ([]string, error) {
+	if !c.operation.TryLock() {
+		return nil, ErrBusy
+	}
+	defer c.operation.Unlock()
 	c.mu.Lock()
 	idle := c.state == StateIdle
 	c.mu.Unlock()
