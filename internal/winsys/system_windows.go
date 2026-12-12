@@ -170,7 +170,7 @@ func ensureActiveFirewallRule(name, exePath string) error {
 		var deleteErr error
 		for _, app := range state.staleApps {
 			// Keep the stored App spelling for deletion, including environment variables.
-			out, err := runFirewallNetsh("delete", "rule", "name="+name, "program="+app)
+			out, err := runFirewallNetsh("delete", "rule", "name="+name, "program="+app, "dir=in")
 			if err != nil && deleteErr == nil {
 				deleteErr = fmt.Errorf("删除旧防火墙规则 %s 失败：%w（%s）", name, err, out)
 			}
@@ -286,7 +286,7 @@ type relayFirewallRules struct {
 }
 
 func (s *relayFirewallRules) inspect(rule firewallRule, name, exePath string) {
-	if !strings.EqualFold(rule.name, name) || !rule.matchesApp(exePath) {
+	if !strings.EqualFold(rule.direction, "In") || !strings.EqualFold(rule.name, name) || !rule.matchesApp(exePath) {
 		return
 	}
 	if rule.allowsRelay() {
@@ -333,6 +333,7 @@ func readFirewallRules(visit func(id string, rule firewallRule)) error {
 type firewallRule struct {
 	name, app, direction, action, protocol string
 	enabled, restrictedProfiles            bool
+	restrictedScope                        bool
 	profiles                               uint8
 }
 
@@ -360,6 +361,9 @@ func parseFirewallRule(raw string) firewallRule {
 			rule.name = value
 		case "Protocol":
 			rule.protocol = value
+		case "LA4", "RA4", "LA6", "RA6", "LPort", "RPort", "IF", "IFType", "Svc":
+			// A rule created for the whole program omits scope filters.
+			rule.restrictedScope = rule.restrictedScope || value != ""
 		case "Profile":
 			rule.restrictedProfiles = true
 			switch strings.ToLower(value) {
@@ -393,7 +397,7 @@ func (r firewallRule) matchesApp(exePath string) bool {
 
 func (r firewallRule) allowsRelay() bool {
 	// The registry omits Profile and Protocol when the rule covers all of them.
-	return r.enabled && strings.EqualFold(r.direction, "In") && strings.EqualFold(r.action, "Allow") &&
+	return r.enabled && !r.restrictedScope && strings.EqualFold(r.direction, "In") && strings.EqualFold(r.action, "Allow") &&
 		(!r.restrictedProfiles || r.profiles == profileAll) &&
 		(r.protocol == "" || r.protocol == "256" || strings.EqualFold(r.protocol, "Any"))
 }

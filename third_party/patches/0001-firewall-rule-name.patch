@@ -7,7 +7,7 @@
 
  // Core: shared globals, WinDivert packet loop, lifecycle (Start/Stop), DllMain.
 
-@@ -1086,68 +1088,329 @@
+@@ -1086,68 +1088,334 @@
  }
 
 
@@ -104,7 +104,7 @@
 +{
 +    const wchar_t *rule_name = NULL, *app = NULL;
 +    BOOL enabled = FALSE, inbound = FALSE, allow = FALSE, all_protocols = TRUE;
-+    BOOL has_profile = FALSE;
++    BOOL has_profile = FALSE, restricted_scope = FALSE;
 +    int profiles = 0;
 +    const int all_profiles = NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC;
 +    wchar_t *context = NULL;
@@ -122,6 +122,11 @@
 +        else if (wcscmp(field, L"Action") == 0) allow = _wcsicmp(value, L"Allow") == 0;
 +        else if (wcscmp(field, L"Protocol") == 0)
 +            all_protocols = *value == L'\0' || wcscmp(value, L"256") == 0 || _wcsicmp(value, L"Any") == 0;
++        else if (wcscmp(field, L"LA4") == 0 || wcscmp(field, L"RA4") == 0 ||
++                 wcscmp(field, L"LA6") == 0 || wcscmp(field, L"RA6") == 0 ||
++                 wcscmp(field, L"LPort") == 0 || wcscmp(field, L"RPort") == 0 ||
++                 wcscmp(field, L"IF") == 0 || wcscmp(field, L"IFType") == 0 || wcscmp(field, L"Svc") == 0)
++            restricted_scope = restricted_scope || *value != 0;
 +        else if (wcscmp(field, L"Profile") == 0)
 +        {
 +            has_profile = TRUE;
@@ -131,9 +136,9 @@
 +            else if (_wcsicmp(value, L"Any") == 0) profiles |= all_profiles;
 +        }
 +    }
-+    if (rule_name == NULL || _wcsicmp(rule_name, name) != 0 || app == NULL || !fw_matches_app(app, exe))
++    if (!inbound || rule_name == NULL || _wcsicmp(rule_name, name) != 0 || app == NULL || !fw_matches_app(app, exe))
 +        return ERROR_SUCCESS;
-+    if (enabled && inbound && allow && all_protocols && (!has_profile || profiles == all_profiles))
++    if (enabled && !restricted_scope && allow && all_protocols && (!has_profile || profiles == all_profiles))
 +    {
 +        state->valid = TRUE;
 +        return ERROR_SUCCESS;
@@ -270,7 +275,7 @@
 -
 +static DWORD fw_delete_stale_rules(const wchar_t *name, const FW_STALE_APP *entry)
 +{
-+    const wchar_t format[] = L"delete rule name=\"%ls\" program=\"%ls\"";
++    const wchar_t format[] = L"delete rule name=\"%ls\" program=\"%ls\" dir=in";
 +    DWORD first_error = ERROR_SUCCESS;
 +    for (; entry != NULL; entry = entry->next)
 +    {
@@ -384,7 +389,7 @@
  }
 
  PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
-@@ -1156,6 +1419,8 @@
+@@ -1156,6 +1424,8 @@
      INT16 priority = 123;
 
      if (running)
@@ -393,7 +398,7 @@
          return FALSE;
 
      InitializeSRWLock(&lock);
-@@ -1170,8 +1435,6 @@
+@@ -1170,8 +1440,6 @@
      running = TRUE;
 
      relay_pool_start();   // optional: connections fall back to blocking relay threads without it
@@ -402,7 +407,7 @@
 
      proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
      if (proxy_thread == NULL)
-@@ -1389,13 +1652,6 @@
+@@ -1389,13 +1657,6 @@
      for (int i = 0; i < 700 && g_handler_threads > 0; i++) Sleep(50);    // up to 35 s
      if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
 
