@@ -53,7 +53,7 @@ export function Home(props: {
     const canStart = !busy && o.elevated && !o.lockError && hasCurrent && blocking.length === 0
     // Only a node that serves UDP offers the choice. While accelerating the
     // control shows what is in use, which is TCP after a UDP fallback.
-    const offersUDP = validConfigs.some(c => c.current && c.udp)
+    const current = validConfigs.find(c => c.current)
     const shownTransport: Transport = st.state === 'idle' || !st.transport ? o.transport : st.transport
 
     const toggle = async () => {
@@ -128,7 +128,7 @@ export function Home(props: {
     // One button per fix, even when two conflicts share it.
     const fixShown = new Set<string>()
     const fixAction = (fix: string) => {
-        if (!o.elevated || !fix || fixShown.has(fix) || busy) return undefined
+        if (o.lockError || !o.elevated || !fix || fixShown.has(fix) || busy) return undefined
         fixShown.add(fix)
         return {label: fixLabels[fix] ?? '自动处理', onClick: () => fixConflict(fix), busy: fixing === fix}
     }
@@ -179,7 +179,7 @@ export function Home(props: {
                             </select>
                         )}
                     <span className="line-actions">
-                        {offersUDP && (
+                        {current?.udpOnly ? <span className="muted">仅 UDP</span> : current?.udp && (
                             <div className="segmented compact" role="group" aria-label="连接方式"
                                  title={st.state !== 'idle' ? '加速中不能切换连接方式，请先停止加速' : 'UDP 连不上节点时会自动改用 TCP'}>
                                 {(['tcp', 'udp'] as Transport[]).map(t => (

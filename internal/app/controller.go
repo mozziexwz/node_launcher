@@ -478,33 +478,64 @@ func (c *Controller) SetAddon(id string, on bool) error {
 	if c.state == StateStarting || c.state == StateStopping {
 		return ErrBusy
 	}
+	if c.settings.Addons[id] == on {
+		return nil
+	}
 	next := copySettings(c.settings)
 	next.Addons[id] = on
-	if c.state == StateRunning {
-		rules := c.session.rules
-		if ruleID, present := rules[id]; on && !present {
-			newID, err := c.red.AddProxyRule(addon.ProcessList(), c.session.proxyID)
-			if err != nil {
-				return err
-			}
-			rules[id] = newID
-			c.log.Printf(logx.App, "已开启 %s 加速（对新连接生效）", addon.Name)
-		} else if !on && present {
-			c.red.DeleteRule(ruleID)
-			delete(rules, id)
-			c.log.Printf(logx.App, "已关闭 %s 加速（已建立的连接不受影响）", addon.Name)
-		}
-		if t := c.session.takeover; t != nil {
-			c.updateTakeoverLocked(t, proxiedProcesses(next))
-		}
-		if d := c.session.diag; d != nil {
-			d.setPrograms(proxiedProcesses(next))
-		}
-	}
+	// A read-only or full disk must never change the live routing rules.
 	if err := c.deps.Layout.SaveSettings(next); err != nil {
 		return err
 	}
+	if c.state == StateRunning {
+		if err := c.applyAddonLocked(addon, next); err != nil {
+			if rollback := c.deps.Layout.SaveSettings(c.settings); rollback != nil {
+				return fmt.Errorf("%w；恢复原设置失败：%v", err, rollback)
+			}
+			return err
+		}
+	}
 	c.settings = next
+	return nil
+}
+
+// applyAddonLocked updates the takeover first. Editing its process list
+// keeps both its position and its enabled state, even on rollback.
+func (c *Controller) applyAddonLocked(addon profiles.Addon, next store.Settings) error {
+	sess := c.session
+	edit := func(settings store.Settings) error {
+		if t := sess.takeover; t != nil {
+			hosts, ports, _ := ruleTargets(t.endpoints)
+			return c.red.EditTCPRule(t.ruleID, proxiedProcesses(settings), hosts, ports, t.proxyID)
+		}
+		return nil
+	}
+	if err := edit(next); err != nil {
+		return fmt.Errorf("更新系统代理接管规则失败：%w", err)
+	}
+	var err error
+	if next.Addons[addon.ID] {
+		var id uint32
+		id, err = c.red.AddProxyRule(addon.ProcessList(), sess.proxyID)
+		if err == nil {
+			sess.rules[addon.ID] = id
+			c.log.Printf(logx.App, "已开启 %s 加速（对新连接生效）", addon.Name)
+		}
+	} else if !c.red.DeleteRule(sess.rules[addon.ID]) {
+		err = fmt.Errorf("关闭 %s 加速失败，分流核心未能删除规则", addon.Name)
+	} else {
+		delete(sess.rules, addon.ID)
+		c.log.Printf(logx.App, "已关闭 %s 加速（已建立的连接不受影响）", addon.Name)
+	}
+	if err != nil {
+		if rollback := edit(c.settings); rollback != nil {
+			return fmt.Errorf("%w；恢复系统代理接管规则失败，请停止加速后重试：%v", err, rollback)
+		}
+		return err
+	}
+	if sess.diag != nil {
+		sess.diag.setPrograms(proxiedProcesses(next))
+	}
 	return nil
 }
 
@@ -623,6 +654,9 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		user, password := eng.Credential()
 		if err := c.deps.Checks.Hello(probe.Proxy{Addr: eng.Addr().String(), User: user, Password: password}, udpCheckTimeout); err != nil {
 			eng.Close()
+			if tcp, _ := cfg.Transports(); !tcp {
+				return nil, nil, fmt.Errorf("UDP 连不上节点，当前配置仅支持 UDP，无法改用 TCP：%w", err)
+			}
 			c.log.Printf(logx.App, "UDP 连不上节点（%v），本次改用 TCP", err)
 			warnings = append(warnings, "UDP 连不上节点，本次改用 TCP 加速。可能是节点没有放行 UDP，或本机网络限制了 UDP")
 			transport = engine.TransportTCP

@@ -3,6 +3,7 @@
 package winsys
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,7 +12,79 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mozziexwz/node_launcher/internal/redirector"
 )
+
+func TestCleanupMatchesOnlyRelayAllows(t *testing.T) {
+	t.Setenv("MSBOOST_TEST_BASE", `C:\测试目录`)
+	const exe = `C:\测试目录\launcher.exe`
+	names := redirector.FirewallRuleNames(exe)
+	prefix := redirector.RulePrefixPatched + " "
+	official := redirector.RulePrefixOfficial + " "
+	for _, c := range []struct {
+		name, app, dir, action, prefix, exact, want string
+	}{
+		{names[0], exe, "In", "Allow", prefix, "", exe},
+		{names[0], `%MSBOOST_TEST_BASE%\launcher.exe`, "In", "Allow", prefix, "", exe},
+		{names[0], exe, "Out", "Allow", prefix, "", ""},
+		{names[0], exe, "In", "Block", prefix, "", ""},
+		{names[0], exe + ".other", "In", "Allow", prefix, "", ""},
+		{prefix + "manual", exe, "In", "Allow", prefix, "", ""},
+		{names[1], exe, "In", "Allow", prefix, "", ""},
+		{names[1], exe, "In", "Allow", official, names[1], exe},
+		{names[1], exe, "In", "Allow", official, official + "other", ""},
+	} {
+		r := parseFirewallRule("v2.30|Active=FALSE|Dir=" + c.dir + "|Action=" + c.action + "|App=" + c.app + "|Name=" + c.name + "|")
+		if got := r.relayProgram(c.prefix, c.exact); got != c.want {
+			t.Errorf("%+v: got %q", c, got)
+		}
+	}
+	if _, err := DeleteFirewallRule(""); err == nil {
+		t.Fatal("empty name accepted")
+	}
+}
+
+func TestRelayCleanupRechecksPolicyBeforeRemoval(t *testing.T) {
+	// Run the production filtering logic against in-memory objects only.
+	script := strings.NewReplacer("Get-NetFirewallRule", "Get-TestRule", "Get-NetFirewallApplicationFilter", "Get-TestApp", "Remove-NetFirewallRule", "Remove-TestRule").Replace(removeRelayScript)
+	if strings.Contains(script, "-NetFirewall") {
+		t.Fatal("unmocked firewall command")
+	}
+	const fake = `
+function Get-TestRule($PolicyStore) {
+    if ($PolicyStore -ne 'PersistentStore') { throw 'unexpected store' }
+    foreach ($id in 'ok','out','block','other','renamed','unknown') {
+        $rule = [pscustomobject]@{Name=$id; DisplayName='MSBOOST relay abc'; Direction='Inbound'; Action='Allow'}
+        if ($id -eq 'out') { $rule.Direction = 'Outbound' }
+        if ($id -eq 'block') { $rule.Action = 'Block' }
+        if ($id -eq 'renamed') { $rule.DisplayName = 'manual' }
+        $rule
+    }
+}
+function Get-TestApp($AssociatedNetFirewallRule) {
+    $path = '%MSBOOST_TEST_BASE%\LAUNCHER.exe'
+    if ($AssociatedNetFirewallRule.Name -eq 'other') { $path = 'C:\other.exe' }
+    [pscustomobject]@{Program=$path}
+}
+function Remove-TestRule($InputObject) {
+    if ($InputObject.Name -ne 'ok') { throw 'unsafe removal' }
+    'removed'
+}
+`
+	var targets []relayRemoval
+	for _, id := range []string{"ok", "out", "block", "other", "renamed"} {
+		targets = append(targets, relayRemoval{id, "MSBOOST relay abc", `C:\测试目录\launcher.exe`})
+	}
+	data, err := json.Marshal(targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runFirewallPowerShell(fake+script, "MSBOOST_RELAY_RULES="+string(data), `MSBOOST_TEST_BASE=C:\测试目录`)
+	if err != nil || strings.Join(strings.Fields(out), " ") != "removed MSBOOST relay abc" {
+		t.Fatalf("cleanup: %v %q", err, out)
+	}
+}
 
 func TestConflicts(t *testing.T) {
 	cases := []struct {

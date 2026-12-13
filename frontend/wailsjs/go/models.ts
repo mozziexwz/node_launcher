@@ -155,6 +155,8 @@ export namespace main {
 	    name: string;
 	    profile: string;
 	    entrance: string;
+	    udp: boolean;
+	    udpOnly: boolean;
 	    error: string;
 	    current: boolean;
 	
@@ -167,6 +169,8 @@ export namespace main {
 	        this.name = source["name"];
 	        this.profile = source["profile"];
 	        this.entrance = source["entrance"];
+	        this.udp = source["udp"];
+	        this.udpOnly = source["udpOnly"];
 	        this.error = source["error"];
 	        this.current = source["current"];
 	    }

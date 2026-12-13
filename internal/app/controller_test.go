@@ -42,16 +42,17 @@ func (e *fakeEngine) Close() error    { e.mu.Lock(); e.closed++; e.mu.Unlock(); 
 func (e *fakeEngine) closeCount() int { e.mu.Lock(); defer e.mu.Unlock(); return e.closed }
 
 type fakeRedirector struct {
-	mu           sync.Mutex
-	calls        []string
-	nextID       uint32
-	failSOCKS    bool
-	failRuleCall int // 1-based AddProxyRule call that fails; 0 = never
-	ruleCalls    int
-	startFails   bool
-	relayErr     error
-	rules        map[uint32]string
-	proxies      map[uint32]bool
+	mu                   sync.Mutex
+	calls                []string
+	nextID               uint32
+	failSOCKS            bool
+	failRuleCall         int // 1-based AddProxyRule call that fails; 0 = never
+	failEdit, failDelete bool
+	ruleCalls            int
+	startFails           bool
+	relayErr             error
+	rules                map[uint32]string
+	proxies              map[uint32]bool
 
 	// TraceConnections is kept out of calls so the existing call sequences
 	// stay as they are; traceLog records where tracing began and ended.
@@ -119,6 +120,9 @@ func (r *fakeRedirector) EditTCPRule(id uint32, processes, hosts, ports string, 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record(fmt.Sprintf("edit-tcp-rule %d %s -> %s:%s via %d", id, processes, hosts, ports, proxyID))
+	if r.failEdit {
+		return errors.New("edit rejected")
+	}
 	if _, ok := r.rules[id]; !ok {
 		return errors.New("no such rule")
 	}
@@ -168,6 +172,9 @@ func (r *fakeRedirector) DeleteRule(id uint32) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record(fmt.Sprintf("delete-rule %d", id))
+	if r.failDelete {
+		return false
+	}
 	_, ok := r.rules[id]
 	delete(r.rules, id)
 	return ok
@@ -790,6 +797,69 @@ func TestSecretsMaskedOnlyDuringSession(t *testing.T) {
 	h.log.Printf(logx.Core, "after session-pass-0")
 	if text := h.log.Recent(1)[0].Text; !strings.Contains(text, "session-pass-0") {
 		t.Fatalf("old session secrets should be released after stop: %q", text)
+	}
+}
+
+func TestAddonFailureKeepsSettingsAndLiveRules(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		on      bool
+		failure string
+	}{
+		{"save before enabling", true, "save"},
+		{"save before disabling", false, "save"},
+		{"takeover edit", true, "edit"},
+		{"add rule", true, "add"},
+		{"delete rule", false, "delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(h *harness) {
+				h.proxies = func() []sysproxy.Endpoint { return []sysproxy.Endpoint{endpoint("127.0.0.1:7890")} }
+			})
+			if err := h.c.SetAddon("discord", !tc.on); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer h.c.Shutdown()
+			before, count, _ := h.red.snapshot()
+			want := proxiedProcesses(h.c.Settings())
+			h.red.mu.Lock()
+			switch tc.failure {
+			case "save":
+				h.c.deps.Layout.Settings = filepath.Join(t.TempDir(), "missing", "settings.json")
+			case "edit":
+				h.red.failEdit = true
+			case "add":
+				h.red.failRuleCall = h.red.ruleCalls + 1
+			case "delete":
+				h.red.failDelete = true
+			}
+			h.red.mu.Unlock()
+			if err := h.c.SetAddon("discord", tc.on); err == nil {
+				t.Fatal("failure ignored")
+			}
+			disk, err := h.layout.LoadSettings()
+			if err != nil || disk.Addons["discord"] == tc.on || h.c.Settings().Addons["discord"] == tc.on {
+				t.Fatalf("settings changed: %v, %v", disk.Addons, err)
+			}
+			after, remaining, _ := h.red.snapshot()
+			if remaining != count || (tc.failure == "save" && !slices.Equal(before, after)) {
+				t.Fatalf("unexpected rule changes: %v", after)
+			}
+			h.red.mu.Lock()
+			got := h.red.rules[h.c.session.takeover.ruleID]
+			h.red.failDelete, h.red.failEdit = false, false
+			h.red.mu.Unlock()
+			if got != want {
+				t.Fatalf("takeover processes: %q, want %q", got, want)
+			}
+			h.c.deps.Layout.Settings = h.layout.Settings
+			if err := h.c.SetAddon("discord", tc.on); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+		})
 	}
 }
 
@@ -1568,6 +1638,27 @@ func boundProtocols(cfg *engine.Config) string {
 		}
 	}
 	return strings.Join(out, ",")
+}
+
+func TestUDPOnlyDoesNotRetryTCP(t *testing.T) {
+	timeout := errors.New("hello timed out")
+	h := newHarness(t, func(h *harness) {
+		m := exampleConfig(t)
+		server := m["profiles"].([]any)[0].(map[string]any)["servers"].([]any)[0].(map[string]any)
+		server["portBindings"].([]any)[0].(map[string]any)["protocol"] = "UDP"
+		writeConfig(t, h.layout, "直连.json", m)
+		h.helloErr = timeout
+	})
+	configs, err := h.layout.ListConfigs()
+	if err != nil || len(configs) != 1 || !configs[0].UDPOnly || !configs[0].UDP {
+		t.Fatalf("UDP-only config: %v, %v", configs, err)
+	}
+	if _, err := h.c.Start(); !errors.Is(err, timeout) || !strings.Contains(err.Error(), "仅支持 UDP") {
+		t.Fatalf("start: %v", err)
+	}
+	if len(h.engines) != 1 || h.engines[0].closeCount() != 1 || h.c.Status().State != StateIdle {
+		t.Fatalf("failed UDP start: engines=%d state=%v", len(h.engines), h.c.Status().State)
+	}
 }
 
 // UDP is used only when chosen and offered. The core never gets both

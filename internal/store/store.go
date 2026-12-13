@@ -179,6 +179,7 @@ type ConfigEntry struct {
 	Profile  string // active profile name
 	Entrance string // "address:port", or the reason no single entrance exists
 	UDP      bool   // the node also serves UDP, so the user may pick it
+	UDPOnly  bool   // no TCP binding for fallback
 	Err      error  // set when the file is not a valid configuration
 }
 
@@ -324,7 +325,8 @@ func describeConfig(name, path string) ConfigEntry {
 		return entry
 	}
 	entry.Profile = cfg.Profile.GetProfileName()
-	_, entry.UDP = cfg.Transports()
+	tcp, udp := cfg.Transports()
+	entry.UDP, entry.UDPOnly = udp, udp && !tcp
 	if t := probe.RelayTargetFromProfile(cfg.Profile); t.Err == "" {
 		entry.Entrance = probe.HostPort(t.Address, t.Port)
 	} else {
