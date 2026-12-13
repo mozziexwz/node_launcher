@@ -1,0 +1,46 @@
+--- a/pb_relay.c
++++ b/pb_relay.c
+@@ -24,7 +24,6 @@
+     }
+
+     int on = 1;
+-    setsockopt(udp_relay_socket, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+     configure_udp_socket(udp_relay_socket, 262144, 30000);
+
+     memset(&local_addr, 0, sizeof(local_addr));
+@@ -33,10 +32,12 @@
+     local_addr.sin_port = htons(LOCAL_UDP_RELAY_PORT);// tracked connections so packets arrive at the
+                                                       // machines real ip and not 127.0.0.1
+
+-    if (bind(udp_relay_socket, (struct sockaddr *)&local_addr, sizeof(local_addr)) == SOCKET_ERROR)
++    // MSBOOST P8: a shared bind can succeed while another socket receives the packets.
++    if (setsockopt(udp_relay_socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&on, sizeof(on)) == SOCKET_ERROR ||
++        bind(udp_relay_socket, (struct sockaddr *)&local_addr, sizeof(local_addr)) == SOCKET_ERROR)
+     {
+         DWORD error = WSAGetLastError();
+-        log_message("UDP bind failed (%lu)", error);
++        log_message("UDP exclusive bind failed (%lu)", error);
+         closesocket(udp_relay_socket);
+         udp_relay_socket = INVALID_SOCKET;
+         WSACleanup();
+@@ -49,16 +50,16 @@
+     {
+         int v6only = 1;
+         setsockopt(udp_relay_socket6, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
+-        setsockopt(udp_relay_socket6, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+         configure_udp_socket(udp_relay_socket6, 262144, 30000);
+         struct sockaddr_in6 a6;
+         memset(&a6, 0, sizeof(a6));
+         a6.sin6_family = AF_INET6;
+         a6.sin6_addr = in6addr_any;   // same tracked packets arrive at machines real IPv6
+         a6.sin6_port = htons(LOCAL_UDP_RELAY_PORT);
+-        if (bind(udp_relay_socket6, (struct sockaddr*)&a6, sizeof(a6)) == SOCKET_ERROR)
+-        {
+-            log_message("IPv6 UDP bind failed (%d)", WSAGetLastError());
++        if (setsockopt(udp_relay_socket6, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&on, sizeof(on)) == SOCKET_ERROR ||
++            bind(udp_relay_socket6, (struct sockaddr*)&a6, sizeof(a6)) == SOCKET_ERROR)
++        {
++            log_message("IPv6 UDP exclusive bind failed (%d)", WSAGetLastError());
+             closesocket(udp_relay_socket6);
+             udp_relay_socket6 = INVALID_SOCKET;
+         }
