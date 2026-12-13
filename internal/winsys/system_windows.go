@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mozziexwz/node_launcher/internal/redirector"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -449,39 +450,85 @@ Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object {
 	return nil
 }
 
-// DeleteFirewallRule removes an inbound rule by name with netsh (needs
-// elevation). A rule that does not exist is not an error.
+// DeleteFirewallRule cleans up the official core's rule for this executable.
 func DeleteFirewallRule(name string) (deleted bool, err error) {
-	out, err := runFirewallNetsh("delete", "rule", "name="+name)
-	if err == nil {
-		return true, nil
+	if !strings.HasPrefix(name, redirector.RulePrefixOfficial+" ") {
+		return false, fmt.Errorf("无效的规则名：%q", name)
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		// netsh exits 1 with "No rules match the specified criteria."
-		return false, nil
-	}
-	return false, fmt.Errorf("删除防火墙规则失败：%w（%s）", err, out)
+	removed, err := deleteRelayRules(redirector.RulePrefixOfficial+" ", name)
+	return len(removed) != 0, err
 }
 
-// DeleteFirewallRulesWithPrefix removes every rule whose display name starts
-// with prefix and returns the removed names (needs elevation). It goes
-// through Get-NetFirewallRule because netsh's listing is localized.
+// DeleteFirewallRulesWithPrefix includes old portable copies, even when
+// their executable no longer exists. A matching prefix alone is insufficient.
 func DeleteFirewallRulesWithPrefix(prefix string) ([]string, error) {
-	if prefix == "" || strings.ContainsAny(prefix, `'*?[]`+"`$") {
+	if prefix != redirector.RulePrefixPatched+" " {
 		return nil, fmt.Errorf("无效的规则前缀：%q", prefix)
 	}
-	// A name is printed only after its rule is gone; a failed removal stops
-	// the script with a non-zero exit code.
-	script := "Get-NetFirewallRule -DisplayName '" + prefix + "*' -ErrorAction SilentlyContinue | " +
-		"ForEach-Object { $_ | Remove-NetFirewallRule -ErrorAction Stop; $_.DisplayName }"
-	out, err := runFirewallPowerShell(script)
+	return deleteRelayRules(prefix, "")
+}
+
+func (r firewallRule) relayProgram(prefix, exact string) string {
+	if !strings.EqualFold(r.direction, "In") || !strings.EqualFold(r.action, "Allow") ||
+		!strings.HasPrefix(r.name, prefix) || (exact != "" && r.name != exact) {
+		return ""
+	}
+	program := r.app
+	if strings.Contains(program, "%") {
+		var err error
+		if program, err = registry.ExpandString(program); err != nil {
+			return ""
+		}
+	}
+	if !filepath.IsAbs(program) || !slices.Contains(redirector.FirewallRuleNames(program), r.name) {
+		return ""
+	}
+	return program
+}
+
+type relayRemoval struct{ ID, Name, Program string }
+
+func deleteRelayRules(prefix, exact string) ([]string, error) {
+	var rules []relayRemoval
+	err := readFirewallRules(func(id string, rule firewallRule) {
+		if program := rule.relayProgram(prefix, exact); program != "" {
+			rules = append(rules, relayRemoval{id, rule.name, program})
+		}
+	})
+	if err != nil || len(rules) == 0 {
+		return nil, err
+	}
+	data, err := json.Marshal(rules)
+	if err != nil {
+		return nil, err
+	}
+	out, err := runFirewallPowerShell(removeRelayScript, "MSBOOST_RELAY_RULES="+string(data))
 	names, rest := parseRuleNames(out, prefix)
 	if err != nil {
 		return names, fmt.Errorf("删除防火墙规则失败：%w（%s）", err, rest)
 	}
 	return names, nil
 }
+
+// Recheck each candidate against the current local policy before deleting it.
+const removeRelayScript = `
+$ErrorActionPreference = 'Stop'
+$targets = @{}
+foreach ($item in (ConvertFrom-Json -InputObject $env:MSBOOST_RELAY_RULES)) {
+    $targets[$item.ID] = $item
+}
+Get-NetFirewallRule -PolicyStore PersistentStore | ForEach-Object {
+    $rule = $_
+    $item = $targets[$rule.Name]
+    if ($item -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and $rule.DisplayName -ceq $item.Name) {
+        $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule
+        $program = [Environment]::ExpandEnvironmentVariables([string]$app.Program)
+        if ([string]::Equals($program, $item.Program, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-NetFirewallRule -InputObject $rule
+            $item.Name
+        }
+    }
+}`
 
 // parseRuleNames separates the printed rule names from any other output.
 func parseRuleNames(output, prefix string) (names []string, rest string) {
