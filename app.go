@@ -26,6 +26,8 @@ import (
 // coreInstance is shared with msboostctl so only one program drives the core.
 const coreInstance = "MSBOOST-Launcher-Core"
 
+var errCoreInUse = errors.New("未取得加速核心使用权，请先关闭其他 MSBOOST 程序（例如 msboostctl），然后重新打开本程序")
+
 // App is bound to the frontend; its exported methods are the UI's API.
 type App struct {
 	ctx      context.Context
@@ -215,7 +217,7 @@ func (a *App) Overview() OverviewDTO {
 		dto.Transport = engine.TransportUDP
 	}
 	if a.lockErr != nil {
-		dto.LockError = "另一个 MSBOOST 程序（例如 msboostctl）正在使用加速核心，请先关闭它，然后重新打开本程序"
+		dto.LockError = errCoreInUse.Error()
 	}
 	return dto
 }
@@ -223,7 +225,7 @@ func (a *App) Overview() OverviewDTO {
 // Start begins acceleration and returns non-fatal warnings.
 func (a *App) Start() ([]string, error) {
 	if a.lockErr != nil {
-		return nil, errors.New("另一个 MSBOOST 程序正在使用加速核心，请先关闭它")
+		return nil, errCoreInUse
 	}
 	return a.ctl.Start()
 }
@@ -375,10 +377,20 @@ func (a *App) ExportDiagnostics() (string, error) {
 
 // FixConflict resolves a conflict the launcher can fix itself (see
 // ConflictDTO.Fix) and reports what it did.
-func (a *App) FixConflict(fix string) ([]string, error) { return a.ctl.FixConflict(fix) }
+func (a *App) FixConflict(fix string) ([]string, error) {
+	if a.lockErr != nil {
+		return nil, errCoreInUse
+	}
+	return a.ctl.FixConflict(fix)
+}
 
 // Cleanup removes the driver service, firewall rules and runtime files.
-func (a *App) Cleanup() ([]string, error) { return a.ctl.Cleanup(a.exePath) }
+func (a *App) Cleanup() ([]string, error) {
+	if a.lockErr != nil {
+		return nil, errCoreInUse
+	}
+	return a.ctl.Cleanup(a.exePath)
+}
 
 // About returns version and license information.
 func (a *App) About() AboutDTO { return aboutInfo() }

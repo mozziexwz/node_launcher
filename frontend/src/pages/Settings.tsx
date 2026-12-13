@@ -65,10 +65,11 @@ export function Settings(props: {
             </Card>
 
             <Card title="清理残留" actions={
-                <button onClick={cleanup} disabled={!idle || cleaning}>
+                <button onClick={cleanup} disabled={!idle || cleaning || !!o.lockError}>
                     {cleaning && <Spinner/>}{cleaning ? '清理中…' : '清理'}
                 </button>
             }>
+                {o.lockError && <Banner kind="warn">{o.lockError}</Banner>}
                 <p className="muted">
                     程序停止加速时会自动卸载驱动。如果程序曾经异常退出，或者打算删除本程序，可以先在这里清理。
                     {!idle && '加速中不能清理，请先停止加速。'}

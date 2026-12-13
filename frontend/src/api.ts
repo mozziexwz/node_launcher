@@ -27,6 +27,7 @@ export interface ConfigItem {
     profile: string
     entrance: string
     udp: boolean // the node also serves UDP
+    udpOnly: boolean
     error: string
     current: boolean
 }

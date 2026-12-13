@@ -32,6 +32,7 @@ type ConfigDTO struct {
 	Profile  string `json:"profile"`
 	Entrance string `json:"entrance"`
 	UDP      bool   `json:"udp"` // the node also serves UDP
+	UDPOnly  bool   `json:"udpOnly"`
 	Error    string `json:"error"`
 	Current  bool   `json:"current"`
 }
@@ -156,7 +157,7 @@ func toStatusDTO(st app.Status) StatusDTO {
 func toConfigDTOs(list []store.ConfigEntry, current string) []ConfigDTO {
 	out := make([]ConfigDTO, 0, len(list))
 	for _, c := range list {
-		dto := ConfigDTO{Name: c.Name, Profile: c.Profile, Entrance: c.Entrance, UDP: c.UDP, Current: c.Name == current}
+		dto := ConfigDTO{Name: c.Name, Profile: c.Profile, Entrance: c.Entrance, UDP: c.UDP, UDPOnly: c.UDPOnly, Current: c.Name == current}
 		if c.Err != nil {
 			dto.Error = c.Err.Error()
 		}
