@@ -49,12 +49,39 @@ func TestRelayStartError(t *testing.T) {
 	}
 }
 
+func TestRuleLocalhostABI(t *testing.T) {
+	var add, edit uintptr
+	core := &Core{procs: map[string]uintptr{
+		"AddRule": syscall.NewCallback(func(_, _, _, _, _, _, id, local uintptr) uintptr {
+			add = local
+			return id
+		}),
+		"EditRule": syscall.NewCallback(func(_, _, _, _, _, _, _, id, local uintptr) uintptr {
+			edit = local
+			return id
+		}),
+	}}
+	for _, allow := range []bool{true, false} {
+		id, err := core.AddRule("game.exe", "*", "*", "*", ProtocolBoth, ActionProxy, 9, allow)
+		if err != nil || id != 9 || add != boolArg(allow) {
+			t.Fatalf("AddRule id=%d localhost=%d error=%v", id, add, err)
+		}
+		err = core.EditRule(id, "game.exe", "*", "*", "*", ProtocolTCP, ActionProxy, 9, allow)
+		if err != nil || edit != boolArg(allow) {
+			t.Fatalf("EditRule localhost=%d error=%v", edit, err)
+		}
+	}
+}
+
 // TestCoreABI exercises configuration calls without Start, so it needs no
 // elevation and never touches WinDivert, the firewall or network traffic.
 func TestCoreABI(t *testing.T) {
 	core, err := Load(coreDLL(t))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if core.procs["GetFlows"] == 0 || core.procs["SetLocalhostViaProxy"] != 0 {
+		t.Fatal("expected ProxyBridge 4.4 per-rule localhost ABI")
 	}
 	core.EnableLogs(true)
 	defer core.EnableLogs(false)
@@ -69,15 +96,15 @@ func TestCoreABI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddProxyConfig: %v", err)
 	}
-	ruleID, err := core.AddRule("MapleStory.exe;Kaizen v92.exe;*.aes", "*", "*", "*", ProtocolBoth, ActionProxy, proxyID)
+	ruleID, err := core.AddRule("MapleStory.exe;Kaizen v92.exe;*.aes", "*", "*", "*", ProtocolBoth, ActionProxy, proxyID, false)
 	if err != nil {
 		t.Fatalf("AddRule: %v", err)
 	}
-	other, err := core.AddRule("other.exe", "*", "*", "", ProtocolTCP, ActionDirect, proxyID)
+	other, err := core.AddRule("other.exe", "*", "*", "", ProtocolTCP, ActionDirect, proxyID, false)
 	if err != nil || other == ruleID {
 		t.Fatalf("second AddRule: id=%d err=%v", other, err)
 	}
-	if err := core.EditRule(other, "MapleStory.exe", "127.0.0.1;::1", "10808,7890", "*", ProtocolTCP, ActionProxy, proxyID); err != nil {
+	if err := core.EditRule(other, "MapleStory.exe", "127.0.0.1;::1", "10808,7890", "*", ProtocolTCP, ActionProxy, proxyID, false); err != nil {
 		t.Fatalf("EditRule: %v", err)
 	}
 	if !core.DisableRule(other) || !core.EnableRule(other) {

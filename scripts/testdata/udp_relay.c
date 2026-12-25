@@ -7,10 +7,21 @@
 #include "ProxyBridge.c"
 
 // Exercise the actual worker on loopback without starting WinDivert.
-#undef INADDR_ANY
-#define INADDR_ANY INADDR_LOOPBACK
-#define in6addr_any in6addr_loopback
-#include "pb_relay.c"
+// 4.4 zero-initializes both wildcard addresses. Change only the bind address.
+static int loopback_bind(SOCKET s, const struct sockaddr *addr, int len) {
+    if (addr->sa_family == AF_INET) {
+        struct sockaddr_in local = *(const struct sockaddr_in *)addr;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return bind(s, (struct sockaddr *)&local, len);
+    }
+    assert(addr->sa_family == AF_INET6);
+    struct sockaddr_in6 local = *(const struct sockaddr_in6 *)addr;
+    local.sin6_addr = in6addr_loopback;
+    return bind(s, (struct sockaddr *)&local, len);
+}
+#define bind loopback_bind
+#include "pb_udp.c"
+#undef bind
 
 static BOOL run_udp(void) {
     relay_start_error = failed_relay_port = 0;
@@ -52,11 +63,28 @@ int main(void) {
     stop_udp();
     closesocket(first);
 
+    int ipv6_checks = 0;
     for (int i = 0; i < 3; i++) {
         assert(run_udp());
         closesocket(competitor(FALSE));
+        if (udp_relay_socket6 != INVALID_SOCKET) {
+            SOCKET other = socket(AF_INET6, SOCK_DGRAM, 0);
+            int on = 1;
+            struct sockaddr_in6 addr = {0};
+            assert(other != INVALID_SOCKET);
+            assert(setsockopt(other, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on)) == 0);
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_loopback;
+            addr.sin6_port = htons(LOCAL_UDP_RELAY_PORT);
+            assert(bind(other, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR);
+            int error = WSAGetLastError();
+            assert(error == WSAEACCES || error == WSAEADDRINUSE);
+            closesocket(other);
+            ipv6_checks++;
+        }
         stop_udp();
     }
+    printf("IPv6 exclusive bind checks: %d\n", ipv6_checks);
     WSACleanup();
     printf("UDP %u conflict (%lu), exclusive bind and 3 restarts passed\n", port, code);
     return 0;

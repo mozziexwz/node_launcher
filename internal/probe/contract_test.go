@@ -5,9 +5,9 @@ package probe
 // server through testdata/probe_contract_server.py and talks to it through a
 // fake local SOCKS5, so both ends of the v2 protocol are exercised for real.
 //
-// The test is skipped unless Python 3 and tcp_probe.py are available:
-// MSBOOST_NODE_PROBE points at tcp_probe.py (CI downloads it at a pinned
-// commit); locally a sibling checkout ../MSBOOST.DE is used when present.
+// CI pins both scripts via MSBOOST_NODE_PROBE and MSBOOST_NODE_PROBE_LEGACY.
+// Local tests use a sibling MSBOOST.DE checkout for the current script when
+// available. Explicit paths require the script and Python 3 to be present.
 
 import (
 	"bufio"
@@ -21,23 +21,26 @@ import (
 	"time"
 )
 
-func nodeProbeScript(t *testing.T) string {
+func nodeProbeScript(t *testing.T, env string) string {
 	t.Helper()
-	candidates := []string{
-		os.Getenv("MSBOOST_NODE_PROBE"),
-		filepath.Join("..", "..", "..", "MSBOOST.DE", "installers", "node", "tcp_probe.py"),
-	}
-	for _, p := range candidates {
-		if p == "" {
-			continue
+	path := os.Getenv(env)
+	if path == "" {
+		if env != "MSBOOST_NODE_PROBE" {
+			t.Skipf("set %s to test the legacy service", env)
 		}
-		if _, err := os.Stat(p); err == nil {
-			abs, _ := filepath.Abs(p)
-			return abs
+		path = filepath.Join("..", "..", "..", "MSBOOST.DE", "installers", "node", "tcp_probe.py")
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			t.Skip("tcp_probe.py not found; set MSBOOST_NODE_PROBE")
 		}
 	}
-	t.Skip("tcp_probe.py not found; set MSBOOST_NODE_PROBE")
-	return ""
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		t.Fatal(err)
+	}
+	return abs
 }
 
 func python(t *testing.T) string {
@@ -49,14 +52,16 @@ func python(t *testing.T) string {
 			}
 		}
 	}
+	if os.Getenv("MSBOOST_NODE_PROBE") != "" || os.Getenv("MSBOOST_NODE_PROBE_LEGACY") != "" {
+		t.Fatal("Python 3 required for the configured node contract tests")
+	}
 	t.Skip("Python 3 not found")
 	return ""
 }
 
 // startNodeProbe launches the real node service and returns its address.
-func startNodeProbe(t *testing.T) string {
+func startNodeProbe(t *testing.T, script string) string {
 	t.Helper()
-	script := nodeProbeScript(t)
 	py := python(t)
 	wrapper, _ := filepath.Abs(filepath.Join("..", "..", "testdata", "probe_contract_server.py"))
 	cmd := exec.Command(py, "-I", wrapper, script)
@@ -114,7 +119,16 @@ func pipeTo(addr string) func(int, net.Conn) {
 }
 
 func TestContractWithNodeProbe(t *testing.T) {
-	addr := startNodeProbe(t)
+	testNodeContract(t, nodeProbeScript(t, "MSBOOST_NODE_PROBE"))
+}
+
+func TestContractWithLegacyNodeProbe(t *testing.T) {
+	testNodeContract(t, nodeProbeScript(t, "MSBOOST_NODE_PROBE_LEGACY"))
+}
+
+func testNodeContract(t *testing.T, script string) {
+	t.Helper()
+	addr := startNodeProbe(t, script)
 	cases := []struct {
 		name      string
 		game      string

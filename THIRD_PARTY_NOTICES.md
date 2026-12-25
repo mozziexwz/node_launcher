@@ -5,14 +5,14 @@
 ## mieru
 
 - 来源：<https://github.com/enfein/mieru>
-- 版本：v3.39.0
+- 版本：v3.41.0
 - 许可：GPL-3.0
 - 使用方式：作为 Go 模块编译进程序（客户端多路复用与本地 SOCKS5 服务端）。
 
 ## ProxyBridge
 
 - 来源：<https://github.com/InterceptSuite/ProxyBridge>
-- 版本：v4.1.0（commit `c9646aaa5991aecb2559141a4f944b82513d2e30`）
+- 版本：v4.4.0_Windows（commit `3e611b87a0aee2fcee79966b5c498d7b7c83fcc0`）
 - 许可：MIT
 - 使用方式：Windows 核心源码以 git 子模块引入（`third_party/ProxyBridge`），编译为 `ProxyBridgeCore.dll`；对其所做的修改记录在 `third_party/patches/`。
 
@@ -44,9 +44,9 @@ SOFTWARE.
 
 | 组件 | 版本 | 许可 | 来源 |
 |---|---|---|---|
-| Wails | v2.16.0 | MIT | <https://github.com/wailsapp/wails> |
+| Wails | v2.17.4 | MIT | <https://github.com/wailsapp/wails> |
 | fyne.io/systray | v1.12.2 | Apache-2.0 | <https://github.com/fyne-io/systray> |
-| React / React DOM | 19.x | MIT | <https://github.com/facebook/react> |
+| React / React DOM | 19.3.1 | MIT | <https://github.com/facebook/react> |
 | Vite | 7.x | MIT | <https://github.com/vitejs/vite> |
 
 `build/windows/icon.ico` 与 `build/appicon.png` 目前是 Wails 模板自带的占位图标，正式发布前替换为 MSBOOST 图标。

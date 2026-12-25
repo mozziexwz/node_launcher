@@ -10,7 +10,7 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
 $objects = (Get-ChildItem -LiteralPath $src -Filter '*.obj' |
-    Where-Object { $_.Name -notin 'ProxyBridge.obj', 'pb_relay.obj' } |
+    Where-Object { $_.Name -notin 'ProxyBridge.obj', 'pb_udp.obj' } |
     ForEach-Object { '"' + $_.FullName + '"' }) -join ' '
 if (!$objects) { throw 'Run scripts/build-core.ps1 first' }
 New-Item -ItemType Directory -Force -Path $out | Out-Null

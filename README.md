@@ -11,10 +11,10 @@
 
 | 组件 | 版本 | 用途 |
 |---|---|---|
-| [mieru](https://github.com/enfein/mieru) | v3.39.0 | 进程内嵌入，提供本地 SOCKS5（只监听 127.0.0.1，端口随机，每次启动生成会话凭据） |
-| [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge) 核心 | v4.1.0 | 编译为 `ProxyBridgeCore.dll`，基于 WinDivert 把指定进程的流量转进本地 SOCKS5 |
+| [mieru](https://github.com/enfein/mieru) | v3.41.0 | 进程内嵌入，提供本地 SOCKS5（只监听 127.0.0.1，端口随机，每次启动生成会话凭据） |
+| [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge) 核心 | v4.4.0_Windows | 编译为 `ProxyBridgeCore.dll`，基于 WinDivert 把指定进程的流量转进本地 SOCKS5 |
 | [WinDivert](https://github.com/basil00/WinDivert) | 2.2.2-A | 官方签名的驱动与库，原样分发 |
-| [Wails](https://wails.io) v2 + React/TypeScript | v2.16.0 | 界面 |
+| [Wails](https://wails.io) v2 + React/TypeScript | v2.17.4 | 界面 |
 
 ## 目录
 
@@ -26,15 +26,15 @@ cmd/msboostctl/  命令行开发与验收工具，走与界面相同的控制流
 docs/          规划与设计文档；各里程碑验收记录（docs/m0~m3/、docs/v*/）；发布说明（docs/releases/）
 legacy/        旧版 BAT 启动器与已移植为 Go 测试的 PowerShell 用例，仅供参考，不参与构建
 scripts/       获取 WinDivert、编译 ProxyBridgeCore.dll、生成图标与第三方许可等脚本
-third_party/   ProxyBridge 子模块（固定 v4.1.0）及补丁，WinDivert 校验值
+third_party/   ProxyBridge 子模块（固定 v4.4.0_Windows）及补丁，WinDivert 校验值
 ```
 
-构建界面：安装 Wails CLI v2.16.0（`go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0`），然后在仓库根目录执行 `wails build`，产物为 `build/bin/MSBOOST-Launcher.exe`。
+构建界面：安装 Wails CLI v2.17.4（`go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.4`），然后在仓库根目录执行 `wails build`，产物为 `build/bin/MSBOOST-Launcher.exe`。
 
 ## 开发环境
 
 - Windows 10/11 x64
-- Go 1.27.1、Node.js 24
+- Go 1.27.5、Node.js 24
 - Visual Studio 2022 Build Tools（“使用 C++ 的桌面开发”），用于编译 `ProxyBridgeCore.dll`
 
 ```powershell

@@ -7,7 +7,7 @@
 
  // Core: shared globals, WinDivert packet loop, lifecycle (Start/Stop), DllMain.
 
-@@ -1086,68 +1088,334 @@
+@@ -1123,68 +1125,334 @@
  }
 
 
@@ -115,19 +115,19 @@
 +        if (value == NULL)
 +            continue;
 +        *value++ = L'\0';
-+        if (wcscmp(field, L"Name") == 0) rule_name = value;
-+        else if (wcscmp(field, L"App") == 0) app = value;
-+        else if (wcscmp(field, L"Active") == 0) enabled = _wcsicmp(value, L"TRUE") == 0;
-+        else if (wcscmp(field, L"Dir") == 0) inbound = _wcsicmp(value, L"In") == 0;
-+        else if (wcscmp(field, L"Action") == 0) allow = _wcsicmp(value, L"Allow") == 0;
-+        else if (wcscmp(field, L"Protocol") == 0)
-+            all_protocols = *value == L'\0' || wcscmp(value, L"256") == 0 || _wcsicmp(value, L"Any") == 0;
-+        else if (wcscmp(field, L"LA4") == 0 || wcscmp(field, L"RA4") == 0 ||
-+                 wcscmp(field, L"LA6") == 0 || wcscmp(field, L"RA6") == 0 ||
-+                 wcscmp(field, L"LPort") == 0 || wcscmp(field, L"RPort") == 0 ||
-+                 wcscmp(field, L"IF") == 0 || wcscmp(field, L"IFType") == 0 || wcscmp(field, L"Svc") == 0)
++        if (_wcsicmp(field, L"Name") == 0) rule_name = value;
++        else if (_wcsicmp(field, L"App") == 0) app = value;
++        else if (_wcsicmp(field, L"Active") == 0) enabled = _wcsicmp(value, L"TRUE") == 0;
++        else if (_wcsicmp(field, L"Dir") == 0) inbound = _wcsicmp(value, L"In") == 0;
++        else if (_wcsicmp(field, L"Action") == 0) allow = _wcsicmp(value, L"Allow") == 0;
++        else if (_wcsicmp(field, L"Protocol") == 0)
++            all_protocols = all_protocols && (*value == L'\0' || wcscmp(value, L"256") == 0 || _wcsicmp(value, L"Any") == 0);
++        else if (_wcsicmp(field, L"LA4") == 0 || _wcsicmp(field, L"RA4") == 0 ||
++                 _wcsicmp(field, L"LA6") == 0 || _wcsicmp(field, L"RA6") == 0 ||
++                 _wcsicmp(field, L"LPort") == 0 || _wcsicmp(field, L"RPort") == 0 ||
++                 _wcsicmp(field, L"IF") == 0 || _wcsicmp(field, L"IFType") == 0 || _wcsicmp(field, L"Svc") == 0)
 +            restricted_scope = restricted_scope || *value != 0;
-+        else if (wcscmp(field, L"Profile") == 0)
++        else if (_wcsicmp(field, L"Profile") == 0)
 +        {
 +            has_profile = TRUE;
 +            if (_wcsicmp(value, L"Domain") == 0) profiles |= NET_FW_PROFILE2_DOMAIN;
@@ -153,7 +153,7 @@
 +    HKEY key;
 +    LSTATUS result = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
 +        L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
-+        0, KEY_QUERY_VALUE, &key);
++        0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
 +    if (result != ERROR_SUCCESS)
 +        return result == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : result;
 +
@@ -348,7 +348,7 @@
 -        L"description=\"Lets ProxyBridge's local relay receive redirected connections on every network profile (VPN adapters are Public).\"",
 +    _snwprintf_s(args, _countof(args), _TRUNCATE,
 +        L"add rule name=\"%ls\" dir=in action=allow program=\"%ls\" enable=yes profile=any "
-+        L"description=\"Lets the MSBOOST launcher's local relay receive redirected game connections on every network profile (VPN adapters are Public).\"",
++        L"description=\"Allows redirected connections to reach the MSBOOST local relay.\"",
          name, exe);
 -    if (fw_run(args, 15000) == 0)
 -        log_message("Windows Firewall: added an inbound allow rule for %ls on all network profiles "
@@ -375,7 +375,7 @@
 +    return TRUE;
 +}
 +
-+static BOOL ensure_firewall_rule(void)
++static BOOL fw_ensure_rule(void)
 +{
 +    if (!fw_service_is_inactive())
 +    {
@@ -389,16 +389,17 @@
  }
 
  PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
-@@ -1156,6 +1424,8 @@
+@@ -1193,6 +1461,9 @@
      INT16 priority = 123;
 
      if (running)
 +        return FALSE;
-+    if (!ensure_firewall_rule())
++
++    if (!fw_ensure_rule())
          return FALSE;
 
      InitializeSRWLock(&lock);
-@@ -1170,8 +1440,6 @@
+@@ -1207,8 +1478,6 @@
      running = TRUE;
 
      relay_pool_start();   // optional: connections fall back to blocking relay threads without it
@@ -407,7 +408,7 @@
 
      proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
      if (proxy_thread == NULL)
-@@ -1389,13 +1657,6 @@
+@@ -1424,13 +1693,6 @@
      for (int i = 0; i < 700 && g_handler_threads > 0; i++) Sleep(50);    // up to 35 s
      if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
 

@@ -1,161 +1,9 @@
---- a/ProxyBridge.c
-+++ b/ProxyBridge.c
-@@ -237,6 +237,15 @@
-                         goto ipv6u_send;
-                     }
- 
-+                    // MSBOOST patch P6: game-domain DNS queries go to the local DNS server and
-+                    // its replies come back from the original server. Ahead of the link-local
-+                    // skip below: the router's DNS server may well be fe80::1.
-+                    {
-+                        int dns_ic6 = dns_intercept_outbound_v6(packet, packet_len, ipv6_header, udp_header, &addr);
-+                        if (dns_ic6 == DNS_IC_DROP) continue;
-+                        if (dns_ic6 == DNS_IC_REWRITTEN) goto ipv6u_send;
-+                    }
-+
-                     if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->DstAddr, dp))
-                     {
-                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
-@@ -357,6 +366,8 @@
-                 }
-                 else
-                 {
-+                    if (dns_intercept_inbound_drop(udp_header, TRUE))   // MSBOOST patch P6
-+                        continue;
-                     if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
-                     {
-                         // Snoop IPv6 DNS responses (AAAA records) for the domain cache.
-@@ -580,6 +591,7 @@
-         {
-             if (addr.Outbound)
-             {
-+                int dns_ic = DNS_IC_PASS;   // MSBOOST patch P6
-                 if (udp_header->SrcPort == htons(LOCAL_UDP_RELAY_PORT))
-                 {
-                     UINT16 dst_port = ntohs(udp_header->DstPort);
-@@ -611,6 +623,13 @@
-                         continue;
-                     }
-                 }
-+                else if ((dns_ic = dns_intercept_outbound_v4(packet, packet_len, ip_header, udp_header, &addr)) != DNS_IC_PASS)
-+                {
-+                    // MSBOOST patch P6: a game-domain DNS query now goes to the local DNS server,
-+                    // or its reply now comes from the original server; checksums and send below.
-+                    if (dns_ic == DNS_IC_DROP)
-+                        continue;
-+                }
-                 else if (is_proxy_udp_endpoint(ip_header->DstAddr, ntohs(udp_header->DstPort)) ||
-                          is_proxy_udp_endpoint(ip_header->SrcAddr, ntohs(udp_header->SrcPort)))
-                 {
-@@ -767,6 +786,8 @@
-             }
-             else
-             {
-+                if (dns_intercept_inbound_drop(udp_header, FALSE))   // MSBOOST patch P6
-+                    continue;
-                 if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
-                 {
-                     // Snoop DNS responses to build the IP→hostname cache used by
-@@ -1252,6 +1273,9 @@
-     // DHCP is deliberately excluded at the filter level so those packets never enter
-     // ProxyBridge at all. DHCP is link-local broadcast (0.0.0.0 -> 255.255.255.255) and
-     // #161  DHCPv4: client 68 / server 67     DHCPv6: client 546 / server 547
-+    // MSBOOST patch P6 appends a clause for outside packets to the local DNS ports.
-+    char dns_ic_clause[128];
-+    dns_intercept_filter_clause(dns_ic_clause, sizeof(dns_ic_clause));
-     snprintf(filter, sizeof(filter),
-         "not impostor and ("
-         "(tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
-@@ -1261,9 +1285,9 @@
-         "(ipv6 and udp and not outbound and udp.SrcPort == 53) or "
-         "(ipv6 and tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
-         "(ipv6 and udp and (outbound or loopback or (udp.DstPort == %d or udp.SrcPort == %d)) and "
--            "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547))",
-+            "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547)%s)",
-         g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT,
--        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT);
-+        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT, dns_ic_clause);
- 
-     // Note: Added 'loopback' to filter to capture localhost (127.x.x.x) traffic
-     // This enables proxying local connections for MITM scenarios
-@@ -1345,6 +1369,16 @@
- 
-     update_has_active_rules();
- 
-+    // MSBOOST patch P6: flush the Windows DNS cache now that the capture runs, so names
-+    // resolved before (Fake-IP answers among them) are asked again: through the intercept
-+    // for game domains, and past the port-53 snoop for SendDomainToProxy.
-+    BOOL send_domain = FALSE;
-+    for (int i = 0; i < g_proxy_config_count && i < MAX_PROXY_CONFIGS; i++)
-+        if (g_proxy_configs[i].config_id != 0 && g_proxy_configs[i].send_domain_to_proxy)
-+            send_domain = TRUE;
-+    if (dns_intercept_active() || send_domain)
-+        flush_dns_resolver_cache();
-+
-     log_message("ProxyBridge started");
-     log_message("Local relay: localhost:%d", g_local_relay_port);
-     for (int i = 0; i < g_proxy_config_count; i++)
-@@ -1468,6 +1502,7 @@
-     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
- 
-     bridge_stop();  // MSBOOST patch P5
-+    dns_intercept_stop();  // MSBOOST patch P6
-     log_message("ProxyBridge stopped");
- 
-     return TRUE;
---- a/ProxyBridge.h
-+++ b/ProxyBridge.h
-@@ -62,6 +62,14 @@
- PROXYBRIDGE_API void ProxyBridge_SetLocalhostViaProxy(BOOL enable);
- // MSBOOST patch P4: loopback TCP ports that rules may proxy while localhost routing is direct.
- PROXYBRIDGE_API void ProxyBridge_SetLocalhostProxyPorts(const UINT16 *ports, UINT32 count);
-+// MSBOOST patch P6: redirect outbound UDP/53 queries whose name matches `domains`
-+// (semicolon-separated patterns, "*.nexon.com" also matches "nexon.com") to the
-+// launcher's local DNS server on local_port_v4 / local_port_v6, and make its
-+// replies come from the original DNS server. Port 0 turns a family off; no
-+// ports or no domains turn the intercept off. Set the ports before
-+// ProxyBridge_Start (its filter drops outside packets to them); while running
-+// only the domain list may change, and turning the intercept off always works.
-+PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 local_port_v6, const char* domains);
- PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback);
- PROXYBRIDGE_API void ProxyBridge_SetConnectionCallback(ConnectionCallback callback);
- PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
---- a/pb_internal.h
-+++ b/pb_internal.h
-@@ -40,7 +40,7 @@
- #define CONNECTION_HASH_SIZE 4096
- #define SOCKS5_BUFFER_SIZE 1024
- #define HTTP_BUFFER_SIZE 1024
--#define FILTER_BUFFER_SIZE 1024
-+#define FILTER_BUFFER_SIZE 2048  // MSBOOST patch P6: room for the DNS intercept clause
- #define LOG_BUFFER_SIZE 1024
- #define MAX_LIST_SIZE 65536  // max byte length for semicolon-delimited host/port/process lists
- 
-@@ -396,6 +396,18 @@
- void handoff_relay_closed_v4(BOOL tracked, UINT32 peer, UINT16 port, UINT32 orig_dest);
- void handoff_relay_closed_v6(BOOL tracked, const struct in6_addr *peer, UINT16 port, const UINT8 orig_dest6[16]);
- 
-+// ---- pb_dns_intercept.c (MSBOOST patch P6: game-domain DNS takeover) ----
-+#define DNS_IC_PASS      0   // not a packet of the intercept: process it as usual
-+#define DNS_IC_REWRITTEN 1   // rewritten: recompute checksums and send
-+#define DNS_IC_DROP      2
-+extern volatile LONG g_dns_ic_port4, g_dns_ic_port6;
-+BOOL dns_intercept_active(void);
-+void dns_intercept_filter_clause(char *buf, size_t size);
-+int  dns_intercept_outbound_v4(void *packet, UINT packet_len, PWINDIVERT_IPHDR ip, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr);
-+int  dns_intercept_outbound_v6(void *packet, UINT packet_len, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr);
-+BOOL dns_intercept_inbound_drop(const WINDIVERT_UDPHDR *udp, BOOL is_ipv6);
-+void dns_intercept_stop(void);
-+
- // ---- ProxyBridge.c ----
- DWORD WINAPI packet_processor(LPVOID arg);
- DWORD WINAPI cleanup_worker(LPVOID arg);
 --- a/pb_dns.c
 +++ b/pb_dns.c
 @@ -10,6 +10,21 @@
      memset(g_dns_cache_v6, 0, sizeof(g_dns_cache_v6));
  }
- 
+
 +// MSBOOST patch P6: a Fake-IP answer (Clash/Mihomo 198.18.0.0/15, fc00::/7) keeps its name
 +// for a day. The soft router keeps such an address bound to one name for a long time, and
 +// a connection opened after the usual 5 minutes would otherwise reach the proxy without
@@ -605,3 +453,155 @@
 +    g_dns_ic_self = g_dns_ic_orphan = g_dns_ic_external = g_dns_ic_evicted = 0;
 +    g_dns_ic_filter_port4 = g_dns_ic_filter_port6 = 0;
 +}
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -41,7 +41,7 @@
+ #define CONNECTION_HASH_SIZE 4096
+ #define SOCKS5_BUFFER_SIZE 1024
+ #define HTTP_BUFFER_SIZE 1024
+-#define FILTER_BUFFER_SIZE 1024
++#define FILTER_BUFFER_SIZE 2048  // MSBOOST patch P6: room for the DNS intercept clause
+ #define LOG_BUFFER_SIZE 1024
+ #define MAX_LIST_SIZE 65536  // max byte length for semicolon-delimited host/port/process lists
+
+@@ -423,6 +423,18 @@
+ void handoff_relay_closed_v4(BOOL tracked, UINT32 peer, UINT16 port, UINT32 orig_dest);
+ void handoff_relay_closed_v6(BOOL tracked, const struct in6_addr *peer, UINT16 port, const UINT8 orig_dest6[16]);
+
++// ---- pb_dns_intercept.c (MSBOOST patch P6: game-domain DNS takeover) ----
++#define DNS_IC_PASS      0   // not a packet of the intercept: process it as usual
++#define DNS_IC_REWRITTEN 1   // rewritten: recompute checksums and send
++#define DNS_IC_DROP      2
++extern volatile LONG g_dns_ic_port4, g_dns_ic_port6;
++BOOL dns_intercept_active(void);
++void dns_intercept_filter_clause(char *buf, size_t size);
++int  dns_intercept_outbound_v4(void *packet, UINT packet_len, PWINDIVERT_IPHDR ip, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr);
++int  dns_intercept_outbound_v6(void *packet, UINT packet_len, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp, WINDIVERT_ADDRESS *addr);
++BOOL dns_intercept_inbound_drop(const WINDIVERT_UDPHDR *udp, BOOL is_ipv6);
++void dns_intercept_stop(void);
++
+ // ---- ProxyBridge.c ----
+ DWORD WINAPI packet_processor(LPVOID arg);
+ DWORD WINAPI cleanup_worker(LPVOID arg);
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -223,6 +223,15 @@
+                         if (memcmp(ipv6_header->DstAddr, _lb6r, 16) != 0)
+                             addr.Outbound = FALSE;
+                         goto ipv6u_send;
++                    }
++
++                    // MSBOOST patch P6: game-domain DNS queries go to the local DNS server and
++                    // its replies come back from the original server. Ahead of the link-local
++                    // skip below: the router's DNS server may well be fe80::1.
++                    {
++                        int dns_ic6 = dns_intercept_outbound_v6(packet, packet_len, ipv6_header, udp_header, &addr);
++                        if (dns_ic6 == DNS_IC_DROP) continue;
++                        if (dns_ic6 == DNS_IC_REWRITTEN) goto ipv6u_send;
+                     }
+
+                     if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->DstAddr, dp))
+@@ -346,6 +355,8 @@
+                 }
+                 else
+                 {
++                    if (dns_intercept_inbound_drop(udp_header, TRUE))   // MSBOOST patch P6
++                        continue;
+                     if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                     {
+                         // Snoop IPv6 DNS responses (AAAA records) for the domain cache.
+@@ -568,6 +579,7 @@
+         {
+             if (addr.Outbound)
+             {
++                int dns_ic = DNS_IC_PASS;   // MSBOOST patch P6
+                 if (udp_header->SrcPort == htons(LOCAL_UDP_RELAY_PORT))
+                 {
+                     // relay -> app: the header the relay kept names the real sender
+@@ -591,6 +603,13 @@
+                     // the relay's own datagrams to and from the proxy: never redirect or evaluate
+                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                     continue;
++                }
++                else if ((dns_ic = dns_intercept_outbound_v4(packet, packet_len, ip_header, udp_header, &addr)) != DNS_IC_PASS)
++                {
++                    // MSBOOST patch P6: a game-domain DNS query now goes to the local DNS server,
++                    // or its reply now comes from the original server; checksums and send below.
++                    if (dns_ic == DNS_IC_DROP)
++                        continue;
+                 }
+                 else if (udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, ip_header->DstAddr, NULL, ntohs(udp_header->DstPort)))
+                 {
+@@ -743,6 +762,8 @@
+             }
+             else
+             {
++                if (dns_intercept_inbound_drop(udp_header, FALSE))   // MSBOOST patch P6
++                    continue;
+                 if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                 {
+                     // Snoop DNS responses to build the IP→hostname cache used by
+@@ -1558,6 +1579,9 @@
+     // DHCP is deliberately excluded at the filter level so those packets never enter
+     // ProxyBridge at all. DHCP is link-local broadcast (0.0.0.0 -> 255.255.255.255) and
+     // #161  DHCPv4: client 68 / server 67     DHCPv6: client 546 / server 547
++    // MSBOOST patch P6 appends a clause for outside packets to the local DNS ports.
++    char dns_ic_clause[128];
++    dns_intercept_filter_clause(dns_ic_clause, sizeof(dns_ic_clause));
+     snprintf(filter, sizeof(filter),
+         "not impostor and ("
+         "(tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
+@@ -1567,9 +1591,9 @@
+         "(ipv6 and udp and not outbound and udp.SrcPort == 53) or "
+         "(ipv6 and tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
+         "(ipv6 and udp and (outbound or loopback or (udp.DstPort == %d or udp.SrcPort == %d)) and "
+-            "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547))",
++            "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547)%s)",
+         g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT,
+-        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT);
++        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT, dns_ic_clause);
+
+     // Note: Added 'loopback' to filter to capture localhost (127.x.x.x) traffic
+     // This enables proxying local connections for MITM scenarios
+@@ -1651,6 +1675,16 @@
+
+     update_has_active_rules();
+
++    // MSBOOST patch P6: flush the Windows DNS cache now that the capture runs, so names
++    // resolved before (Fake-IP answers among them) are asked again: through the intercept
++    // for game domains, and past the port-53 snoop for SendDomainToProxy.
++    BOOL send_domain = FALSE;
++    for (int i = 0; i < g_proxy_config_count && i < MAX_PROXY_CONFIGS; i++)
++        if (g_proxy_configs[i].config_id != 0 && g_proxy_configs[i].send_domain_to_proxy)
++            send_domain = TRUE;
++    if (dns_intercept_active() || send_domain)
++        flush_dns_resolver_cache();
++
+     log_message("ProxyBridge started");
+     log_message("Local relay: localhost:%d", g_local_relay_port);
+     for (int i = 0; i < g_proxy_config_count; i++)
+@@ -1762,6 +1796,7 @@
+     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+
+     bridge_stop();  // MSBOOST patch P5
++    dns_intercept_stop();  // MSBOOST patch P6
+     log_message("ProxyBridge stopped");
+
+     return TRUE;
+--- a/ProxyBridge.h
++++ b/ProxyBridge.h
+@@ -90,6 +90,14 @@
+ PROXYBRIDGE_API void ProxyBridge_SetEnabled(BOOL enable);   // main switch: FALSE pauses all rules for new connections (default TRUE)
+ // MSBOOST patch P4: loopback TCP ports that rules may proxy while localhost routing is direct.
+ PROXYBRIDGE_API void ProxyBridge_SetLocalhostProxyPorts(const UINT16 *ports, UINT32 count);
++// MSBOOST patch P6: redirect outbound UDP/53 queries whose name matches `domains`
++// (semicolon-separated patterns, "*.nexon.com" also matches "nexon.com") to the
++// launcher's local DNS server on local_port_v4 / local_port_v6, and make its
++// replies come from the original DNS server. Port 0 turns a family off; no
++// ports or no domains turn the intercept off. Set the ports before
++// ProxyBridge_Start (its filter drops outside packets to them); while running
++// only the domain list may change, and turning the intercept off always works.
++PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 local_port_v6, const char* domains);
+ PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback);
+ PROXYBRIDGE_API void ProxyBridge_SetConnectionCallback(ConnectionCallback callback);
+ PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);

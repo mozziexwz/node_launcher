@@ -11,7 +11,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
@@ -23,9 +23,13 @@ jobs:
         shell: pwsh
         run: ./scripts/build-core.ps1
 
-      - uses: actions/setup-go@v5
+      - name: Test UDP relay conflict and restarts
+        shell: pwsh
+        run: ./scripts/test-udp-relay.ps1
+
+      - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.1'
+          go-version: '1.27.5'
 
       # Release builds embed build/core (-tags bundle); vet that file set too.
       - name: Vet
@@ -33,18 +37,20 @@ jobs:
           go vet ./...
           go vet -tags bundle .
 
-      # Node-side v2 probe for the contract test, pinned to mozziexwz/node v2.3.0.
-      - name: Fetch node-side tcp_probe.py
+      - name: Fetch current and legacy node probes (pinned commits)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force .cache | Out-Null
           Invoke-WebRequest -UseBasicParsing -OutFile .cache/tcp_probe.py `
+            https://raw.githubusercontent.com/mozziexwz/node/f0e282b0c4c803ef332f0c1c4c87ec1936ab9129/installers/node/tcp_probe.py
+          Invoke-WebRequest -UseBasicParsing -OutFile .cache/tcp_probe_legacy.py `
             https://raw.githubusercontent.com/mozziexwz/node/4ebfc29331e61b4f65870ebe9ce70b733eee8d74/installers/node/tcp_probe.py
 
       - name: Test
         env:
           MSBOOST_CORE_DLL: ${{ github.workspace }}\build\core\ProxyBridgeCore.dll
           MSBOOST_NODE_PROBE: ${{ github.workspace }}\.cache\tcp_probe.py
+          MSBOOST_NODE_PROBE_LEGACY: ${{ github.workspace }}\.cache\tcp_probe_legacy.py
         run: go test -count=1 ./...
 
       # Command-line tool for development and diagnostics, next to our patched
@@ -56,13 +62,13 @@ jobs:
           Copy-Item build/core/* build/m1/
           (Get-ChildItem build/m1) | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name } | Set-Content build/m1/SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: msboostctl-windows-x64
           path: build/m1/
           if-no-files-found: error
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
 
@@ -71,7 +77,7 @@ jobs:
       - name: Build launcher (Wails)
         shell: pwsh
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.4
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME
             $cfg = Get-Content wails.json -Raw | ConvertFrom-Json
@@ -95,7 +101,7 @@ jobs:
           Copy-Item LICENSE "$dir/LICENSE.txt"
           (Get-ChildItem $dir -File) | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name } | Set-Content "$dir/SHA256SUMS.txt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: MSBOOST-Launcher-${{ env.VERSION }}-windows-x64
           path: build/release/
@@ -109,9 +115,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: MSBOOST-Launcher-${{ github.ref_name }}-windows-x64
           path: package
