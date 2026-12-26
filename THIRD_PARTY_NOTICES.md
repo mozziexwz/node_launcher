@@ -56,4 +56,4 @@ SOFTWARE.
 - 来源：<https://github.com/basil00/WinDivert>
 - 版本：2.2.2-A
 - 许可：LGPL-3.0 与 GPL-2.0 双许可，本项目按 LGPL-3.0 使用
-- 使用方式：分发官方发布包中未经修改的 `WinDivert.dll` 与 `WinDivert64.sys`（已由作者签名）。发布包 SHA-256 记录在 `third_party/windivert.sha256`；对应源码可从上游获取。
+- 使用方式：原样分发官方发布包中的 `WinDivert.dll`（未签名）和 `WinDivert64.sys`（有数字签名）。官方压缩包的 SHA-256 记录在 `third_party/windivert.sha256`。对应源码可从上游获取。

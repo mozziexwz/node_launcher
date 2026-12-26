@@ -42,7 +42,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force .cache | Out-Null
           Invoke-WebRequest -UseBasicParsing -OutFile .cache/tcp_probe.py `
-            https://raw.githubusercontent.com/mozziexwz/node/f0e282b0c4c803ef332f0c1c4c87ec1936ab9129/installers/node/tcp_probe.py
+            https://raw.githubusercontent.com/mozziexwz/node/494264732af0961d1a7c3ca6941168b4fc9c9703/installers/node/tcp_probe.py
           Invoke-WebRequest -UseBasicParsing -OutFile .cache/tcp_probe_legacy.py `
             https://raw.githubusercontent.com/mozziexwz/node/4ebfc29331e61b4f65870ebe9ce70b733eee8d74/installers/node/tcp_probe.py
 
@@ -88,6 +88,13 @@ jobs:
           }
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           wails build -clean -m -platform windows/amd64 -tags bundle -ldflags "-X main.version=$version"
+
+      - name: Audit the bundled executable and frontend dependencies
+        shell: pwsh
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -mode binary build/bin/MSBOOST-Launcher.exe
+          if ($LASTEXITCODE -ne 0) { throw 'govulncheck failed' }
+          npm audit --prefix frontend
 
       # The portable release: one exe plus the license files.
       - name: Assemble release folder

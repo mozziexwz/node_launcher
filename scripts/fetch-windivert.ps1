@@ -4,7 +4,7 @@
   third_party\windivert.sha256 and extract it to .cache\windivert\.
 
 .NOTES
-  The driver and DLL are used exactly as published (they are signed upstream).
+  The signed driver and unsigned DLL are used exactly as published.
   Works on Windows PowerShell 5.1 and PowerShell 7.
 #>
 [CmdletBinding()]

@@ -13,7 +13,7 @@
 |---|---|---|
 | [mieru](https://github.com/enfein/mieru) | v3.41.0 | 进程内嵌入，提供本地 SOCKS5（只监听 127.0.0.1，端口随机，每次启动生成会话凭据） |
 | [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge) 核心 | v4.4.0_Windows | 编译为 `ProxyBridgeCore.dll`，基于 WinDivert 把指定进程的流量转进本地 SOCKS5 |
-| [WinDivert](https://github.com/basil00/WinDivert) | 2.2.2-A | 官方签名的驱动与库，原样分发 |
+| [WinDivert](https://github.com/basil00/WinDivert) | 2.2.2-A | 校验官方压缩包的 SHA-256 后原样分发。驱动有数字签名，DLL 未签名 |
 | [Wails](https://wails.io) v2 + React/TypeScript | v2.17.4 | 界面 |
 
 ## 目录
