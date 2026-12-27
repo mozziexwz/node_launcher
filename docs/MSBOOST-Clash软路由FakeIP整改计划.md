@@ -352,7 +352,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 lo
 
 ### 真机验收（Clash 软路由 Fake-IP 环境，不加任何 `fake-ip-filter`）
 - [ ] **问题 1 — 域名入口（IPv4）**：导入入口为域名的配置，不开启加速点“网络检测”，“到中转服务器延迟”显示真实公网 IPv4 而非 `198.18.x.x`；日志记录已通过 DoH 绕过 Fake-IP；开始加速成功建立隧道
-- [x] **问题 1 — 域名入口（IPv6）**：导入入口为 IPv6 域名的配置，通过 IPv4 DoH（`223.5.5.5`）及 IPv6 DoH 均能解析出真实 IPv6 入口，入口测速和加速正常（实测：`dmit1v6.msboost.de` 本机 DNS 给 `198.18.27.186`，DoH 得到真实 IPv6，入口 155 ms，加速正常；未分别验证 IPv4 与 IPv6 两类 DoH 服务器）
+- [x] **问题 1 — 域名入口（IPv6）**：导入入口为 IPv6 域名的配置，通过 IPv4 DoH（`223.5.5.5`）及 IPv6 DoH 均能解析出真实 IPv6 入口，入口测速和加速正常（实测：`relay-ipv6.example.com` 本机 DNS 给 `198.18.27.186`，DoH 得到真实 IPv6，入口 155 ms，加速正常；未分别验证 IPv4 与 IPv6 两类 DoH 服务器）
 - [ ] **问题 1 — 软路由 53 端口劫持验证**：软路由开启 DNS 劫持时，网络检测的“公共 DNS 对照”与入口解析均不受劫持影响，返回真实 IP
 - [ ] **问题 2 — 加速中域名解析验证**：未加速时 `nslookup x-csauth.ngs.nexon.com` 返回 `198.18.x.x`；点击“开始加速”后，再查 `us-sso.nexon.io`、`x-csauth.ngs.nexon.com`、`config.na.nexon.com` 均直接返回真实公网 IP（且“网络检测”本机 DNS 一项显示正常）
 - [x] **问题 2 — 非游戏流量零干扰验证**：加速期间，电脑浏览器查 `youtube.com` / `google.com` 仍从软路由拿到 `198.18.x.x`，科学上网与国内直连完全正常（由日志确认：加速期间名单外的 `ml.netcat.be` 仍从软路由拿到 `198.18.6.134`；未专门用浏览器测）
@@ -390,7 +390,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetDNSIntercept(UINT16 local_port_v4, UINT16 lo
 
 ### 真机测试（2026-12-07）
 
-环境：网卡 DNS 为路由器 `192.168.11.1`（前两轮开着 Clash Fake-IP，第三轮关闭 Clash），本机另开系统代理 `127.0.0.1:7897`；节点 `LAX-DMIT-IPV6`，入口为 IPv6 域名；游戏为 GMS（Nexon Launcher）。
+环境：网卡 DNS 为路由器 `192.168.11.1`（前两轮开着 Clash Fake-IP，第三轮关闭 Clash），本机另开系统代理 `127.0.0.1:7897`；节点 `example-ipv6-relay`，入口为 IPv6 域名；游戏为 GMS（Nexon Launcher）。
 
 | 轮次 | 软路由 | 结果 |
 | --- | --- | --- |
