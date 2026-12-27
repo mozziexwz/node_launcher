@@ -5,7 +5,7 @@
 - 只代理冒险岛相关进程（可选加上 Discord、Steam），其他软件直连。
 - 不改路由表、DNS 和系统代理，也不装虚拟网卡。
 
-> **状态：已正式发布，下载见 [Releases](https://github.com/mozziexwz/node_launcher/releases)。** 各版本说明在 [docs/releases/](docs/releases/)，规划见 [docs/MSBOOST一体化启动器开发规划.md](docs/MSBOOST一体化启动器开发规划.md)。
+> **状态：已正式发布，下载见 [Releases](https://github.com/mozziexwz/node_launcher/releases)。** 各版本说明在 [docs/releases/](docs/releases/)，使用说明见 [docs/guide/MSBOOST启动器使用指南.html](docs/guide/MSBOOST启动器使用指南.html)。
 
 ## 组成
 
@@ -23,7 +23,7 @@ main.go, app.go, tray.go   Wails 界面入口、前端绑定、托盘
 frontend/      界面（React + TypeScript + Vite）
 internal/      app（启停控制）、engine（嵌入 mieru）、redirector（ProxyBridgeCore.dll）、probe（网络检测）、sysproxy、profiles、store、winsys 等
 cmd/msboostctl/  命令行开发与验收工具，走与界面相同的控制流程，不随发布包分发
-docs/          规划与设计文档；各里程碑验收记录（docs/m0~m3/、docs/v*/）；发布说明（docs/releases/）
+docs/          离线使用指南（docs/guide/）与发布说明（docs/releases/）
 legacy/        旧版 BAT 启动器与已移植为 Go 测试的 PowerShell 用例，仅供参考，不参与构建
 scripts/       获取 WinDivert、编译 ProxyBridgeCore.dll、生成图标与第三方许可等脚本
 third_party/   ProxyBridge 子模块（固定 v4.4.0_Windows）及补丁，WinDivert 校验值
