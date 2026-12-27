@@ -14,17 +14,18 @@ import (
 // Values sent to the frontend. Times are Unix milliseconds; 0 means unset.
 
 type StatusDTO struct {
-	State        string          `json:"state"` // idle | starting | running | stopping
-	Config       string          `json:"config"`
-	SinceUnix    int64           `json:"sinceUnix"`
-	Upload       int64           `json:"upload"` // bytes exchanged with the node
-	Download     int64           `json:"download"`
-	UploadRate   int64           `json:"uploadRate"` // bytes per second
-	DownloadRate int64           `json:"downloadRate"`
-	SystemProxy  []string        `json:"systemProxy"` // system proxy endpoints taken over
-	Transport    string          `json:"transport"`   // tcp | udp while accelerating, else ""
-	LastError    string          `json:"lastError"`
-	Addons       map[string]bool `json:"addons"`
+	State          string          `json:"state"` // idle | starting | running | stopping
+	Config         string          `json:"config"`
+	SinceUnix      int64           `json:"sinceUnix"`
+	Upload         int64           `json:"upload"` // bytes exchanged with the node
+	Download       int64           `json:"download"`
+	UploadRate     int64           `json:"uploadRate"` // bytes per second
+	DownloadRate   int64           `json:"downloadRate"`
+	SystemProxy    []string        `json:"systemProxy"` // system proxy endpoints taken over
+	Transport      string          `json:"transport"`   // tcp | udp while accelerating, else ""
+	NetworkWarning string          `json:"networkWarning"`
+	LastError      string          `json:"lastError"`
+	Addons         map[string]bool `json:"addons"`
 }
 
 type ConfigDTO struct {
@@ -146,7 +147,7 @@ func toStatusDTO(st app.Status) StatusDTO {
 		State: string(st.State), Config: st.Config,
 		Upload: st.Upload, Download: st.Download, UploadRate: st.UploadRate, DownloadRate: st.DownloadRate,
 		SystemProxy: st.SystemProxy, Transport: st.Transport,
-		LastError: st.LastError, Addons: st.Addons,
+		NetworkWarning: st.NetworkWarning, LastError: st.LastError, Addons: st.Addons,
 	}
 	if !st.Since.IsZero() {
 		dto.SinceUnix = st.Since.UnixMilli()

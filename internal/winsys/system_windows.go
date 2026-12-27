@@ -148,24 +148,37 @@ func FirewallServiceInactive() bool {
 // EnsureFirewallRule verifies the inbound allow before any relay listener
 // starts. It returns false with no error when MpsSvc is inactive.
 func EnsureFirewallRule(name, exePath string) (bool, error) {
+	ensured, rollback, err := PrepareFirewallRule(name, exePath)
+	if err != nil && rollback != nil {
+		err = errors.Join(err, rollback())
+	}
+	return ensured, err
+}
+
+// PrepareFirewallRule returns an undo only for a rule added by this start,
+// even if the final verification fails. Existing valid rules stay in place.
+func PrepareFirewallRule(name, exePath string) (ensured bool, rollback func() error, err error) {
 	firewallRuleMu.Lock()
 	defer firewallRuleMu.Unlock()
 	if FirewallServiceInactive() {
-		return false, nil
+		return false, rollback, nil
 	}
-	if err := ensureActiveFirewallRule(name, exePath); err != nil {
+	if err := ensureActiveFirewallRule(name, exePath, &rollback); err != nil {
 		if FirewallServiceInactive() {
-			return false, nil
+			return false, rollback, nil
 		}
-		return false, err
+		return false, rollback, err
 	}
-	return true, nil
+	return true, rollback, nil
 }
 
-func ensureActiveFirewallRule(name, exePath string) error {
+func ensureActiveFirewallRule(name, exePath string, rollback *func() error) error {
 	state, err := relayFirewallRuleState(name, exePath)
 	if err != nil {
 		return err
+	}
+	if state.valid {
+		return nil
 	}
 	if len(state.staleApps) > 0 {
 		var deleteErr error
@@ -197,6 +210,15 @@ func ensureActiveFirewallRule(name, exePath string) error {
 		"description=Lets the MSBOOST launcher's local relay receive redirected game connections on every network profile (VPN adapters are Public).")
 	if err != nil {
 		return fmt.Errorf("添加防火墙规则 %s 失败：%w（%s）", name, err, out)
+	}
+	*rollback = func() error {
+		firewallRuleMu.Lock()
+		defer firewallRuleMu.Unlock()
+		out, err := runFirewallNetsh("delete", "rule", "name="+name, "program="+exePath, "dir=in")
+		if err != nil {
+			return fmt.Errorf("撤销本次新增的中继防火墙规则失败：%w（%s）", err, out)
+		}
+		return nil
 	}
 	state, err = relayFirewallRuleState(name, exePath)
 	if err != nil {

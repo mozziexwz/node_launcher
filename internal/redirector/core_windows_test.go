@@ -85,6 +85,9 @@ func TestCoreABI(t *testing.T) {
 	}
 	core.EnableLogs(true)
 	defer core.EnableLogs(false)
+	if mask, ok := core.GetRelayStatus(); os.Getenv("MSBOOST_CORE_DLL") != "" && (!ok || mask != 0) {
+		t.Fatalf("stopped relay status=%d, available=%v", mask, ok)
+	}
 	if os.Getenv("MSBOOST_CORE_DLL") != "" && core.procs["GetRelayStartError"] == 0 {
 		t.Fatal("patched DLL missing GetRelayStartError")
 	}

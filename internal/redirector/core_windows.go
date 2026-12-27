@@ -52,7 +52,7 @@ var exportNames = []string{
 
 // optionalExports exist only in our patched build (patches P4, P6 and P7); the
 // official DLL and older builds lack them.
-var optionalExports = []string{"SetLocalhostProxyPorts", "SetDNSIntercept", "GetRelayStartError"}
+var optionalExports = []string{"SetLocalhostProxyPorts", "SetDNSIntercept", "GetRelayStartError", "GetRelayStatus"}
 
 // Core is a loaded ProxyBridgeCore.dll. The engine keeps global state, so
 // only one Core should be used per process. Never unload it while worker
@@ -265,6 +265,14 @@ func (c *Core) RelayStartError() error {
 		protocol = "UDP"
 	}
 	return fmt.Errorf("本地 %s 中继端口 %d 启动失败（Windows 错误 %d），请检查端口是否被占用或被系统保留，详细原因见日志", protocol, port, uint32(code))
+}
+
+// GetRelayStatus distinguishes an unavailable API from a stopped relay.
+func (c *Core) GetRelayStatus() (uint32, bool) {
+	if c.procs["GetRelayStatus"] == 0 {
+		return 0, false
+	}
+	return uint32(c.call("GetRelayStatus")), true
 }
 
 // Stop ends interception. It blocks while relays drain, which upstream

@@ -95,3 +95,12 @@ func TestCollectOnThisComputer(t *testing.T) {
 		}
 	}
 }
+
+func TestHasPublicIPv6(t *testing.T) {
+	for ip, want := range map[string]bool{"::1": false, "fe80::3": false, "fd01::5": false, "192.0.2.1": false, "2001:db8::1": true} {
+		s := Snapshot{Adapters: []Adapter{{Addresses: []net.IP{net.ParseIP(ip)}}}}
+		if s.HasPublicIPv6() != want {
+			t.Fatal(ip)
+		}
+	}
+}

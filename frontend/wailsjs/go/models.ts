@@ -247,6 +247,7 @@ export namespace main {
 	    uploadRate: number;
 	    downloadRate: number;
 	    systemProxy: string[];
+	    networkWarning: string;
 	    lastError: string;
 	    addons: Record<string, boolean>;
 	
@@ -264,6 +265,7 @@ export namespace main {
 	        this.uploadRate = source["uploadRate"];
 	        this.downloadRate = source["downloadRate"];
 	        this.systemProxy = source["systemProxy"];
+	        this.networkWarning = source["networkWarning"];
 	        this.lastError = source["lastError"];
 	        this.addons = source["addons"];
 	    }

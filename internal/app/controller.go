@@ -68,6 +68,7 @@ type Redirector interface {
 	TraceConnections(fn func(ConnEvent)) (stop func())
 	Start() bool
 	RelayStartError() error
+	IPv6RelayWarning() string
 	Stop() bool
 }
 
@@ -85,8 +86,8 @@ type System interface {
 	// FlushDNSCache empties the Windows DNS client cache.
 	FlushDNSCache() error
 	Conflicts() []Conflict
-	// EnsureFirewallRule verifies the inbound allow, or reports that MpsSvc is inactive.
-	EnsureFirewallRule() (bool, error)
+	// PrepareFirewallRule verifies the inbound allow, or reports that MpsSvc is inactive.
+	PrepareFirewallRule() (bool, func() error, error)
 	RunningProcesses(names []string) []string
 	// StopDriver stops the packet driver service and reports its state.
 	StopDriver() (string, error)
@@ -190,6 +191,7 @@ type Deps struct {
 	// PrepareRuntime, when set, checks the redirector's files before every
 	// start and keeps them locked until release is called after the start.
 	PrepareRuntime func() (release func(), err error)
+	watchNetwork   func(chan<- struct{}) (func() error, error)
 	// SystemProxies, when set, returns the Windows system proxy endpoints;
 	// the game's connections to them are then taken over (sysproxy.go).
 	SystemProxies func() []sysproxy.Endpoint
@@ -230,19 +232,20 @@ const (
 
 // Status is a snapshot for the UI. Traffic is with the node, in bytes.
 type Status struct {
-	State        State
-	Config       string
-	Since        time.Time
-	Accepted     int64
-	Active       int64
-	Upload       int64
-	Download     int64
-	UploadRate   int64 // bytes per second
-	DownloadRate int64
-	SystemProxy  []string // system proxy endpoints being taken over
-	Transport    string   // engine.TransportTCP or TransportUDP while accelerating
-	Addons       map[string]bool
-	LastError    string
+	State          State
+	Config         string
+	Since          time.Time
+	Accepted       int64
+	Active         int64
+	Upload         int64
+	Download       int64
+	UploadRate     int64 // bytes per second
+	DownloadRate   int64
+	SystemProxy    []string // system proxy endpoints being taken over
+	Transport      string   // engine.TransportTCP or TransportUDP while accelerating
+	Addons         map[string]bool
+	NetworkWarning string
+	LastError      string
 }
 
 // Errors the UI may want to distinguish.
@@ -256,7 +259,9 @@ var (
 const gameRuleKey = "game"
 
 type session struct {
-	config string
+	stopNetwork    func()
+	networkWarning string
+	config         string
 	// cfg is the whole configuration file; the core runs on the bindings
 	// of transport only.
 	cfg       *engine.Config
@@ -335,6 +340,7 @@ func (c *Controller) statusLocked() Status {
 	st := Status{State: c.state, Config: c.settings.CurrentConfig, LastError: c.lastErr, Addons: copySettings(c.settings).Addons}
 	if c.session != nil {
 		st.Config = c.session.config
+		st.NetworkWarning = c.session.networkWarning
 		st.Transport = c.session.transport
 		st.Since = c.session.since
 		stats := c.session.eng.Stats()
@@ -562,6 +568,12 @@ func (c *Controller) Start() (warnings []string, err error) {
 	c.emit()
 
 	sess, warnings, err := c.startSession(settings)
+	if err == nil && c.deps.watchNetwork != nil {
+		if e := c.startNetworkWatch(sess); e != nil {
+			c.log.Printf(logx.App, "网络变化监听失败：%v", e)
+			warnings = append(warnings, "无法监听网络变化，切换网络或唤醒电脑后请手动检查加速状态。")
+		}
+	}
 
 	c.mu.Lock()
 	if err != nil {
@@ -626,7 +638,14 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	if err := c.deps.Checks.missingIPv6(cfg.Profile); err != nil {
 		return nil, nil, err
 	}
-	ensured, err := sys.EnsureFirewallRule()
+	ensured, rollback, err := sys.PrepareFirewallRule()
+	if rollback != nil {
+		undo = append(undo, func() {
+			if e := rollback(); e != nil {
+				err = errors.Join(err, e)
+			}
+		})
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("无法确保 MSBOOST 防火墙入站放行规则：%w", err)
 	}
@@ -734,6 +753,9 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 			return nil, nil, errDriverUnloading
 		}
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
+	}
+	if warning := red.IPv6RelayWarning(); warning != "" {
+		warnings = append(warnings, warning)
 	}
 	if dnsTakeover == probe.TakeoverOn {
 		// Only now that the intercept runs: Fake-IP answers cached before
@@ -931,6 +953,9 @@ func (c *Controller) stop() error {
 	sess, red := c.session, c.red
 	c.mu.Unlock()
 	c.emit()
+	if sess.stopNetwork != nil {
+		sess.stopNetwork()
+	}
 	if sess.takeover != nil {
 		sess.takeover.stopWatching() // outside c.mu: the watcher takes it
 	}

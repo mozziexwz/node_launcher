@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -18,6 +19,7 @@ const (
 	WinDivertService   = "WinDivert"
 	ProxyBridgeService = "ProxyBridgeSvc" // the official ProxyBridge app's service
 
+	relayUDPPort = 34011
 	relayTCPPort = 34010 // ProxyBridge TCP relay (LOCAL_PROXY_PORT)
 )
 
@@ -159,12 +161,41 @@ func stateName(state uint32) string {
 	return fmt.Sprintf("STATE_%d", state)
 }
 
-// RelayPortConflicts reports existing TCP listeners on the ProxyBridge relay
-// port. Reading the TCP tables keeps preflight from opening a listener that
-// would trigger Windows Firewall's app prompt.
-func RelayPortConflicts() []string { return portConflicts(relayTCPPort) }
+// RelayPortConflicts finds existing TCP and UDP relay listeners without creating a
+// socket. Binding a wildcard listener for a probe can trigger Windows Firewall.
+func RelayPortConflicts() []string {
+	return append(portConflicts(relayTCPPort), udpPortConflicts(relayUDPPort)...)
+}
 
 var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
+var getExtendedUDPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedUdpTable")
+
+func udpPortConflicts(port int) []string {
+	const udpTableOwnerPID = 1
+	var busy []string
+	for _, layout := range [...]struct {
+		family                   uintptr
+		rowSize, addrLen, portAt int
+	}{
+		{windows.AF_INET, 12, net.IPv4len, 4},   // MIB_UDPROW_OWNER_PID
+		{windows.AF_INET6, 28, net.IPv6len, 20}, // MIB_UDP6ROW_OWNER_PID
+	} {
+		table := listenerTable(getExtendedUDPTable, layout.family, udpTableOwnerPID)
+		if len(table) < 4 {
+			continue
+		}
+		count, rows := binary.LittleEndian.Uint32(table), table[4:]
+		for count > 0 && len(rows) >= layout.rowSize {
+			if int(binary.BigEndian.Uint16(rows[layout.portAt:])) == port {
+				busy = append(busy, fmt.Sprintf("UDP %d（%s）", port, net.IP(rows[:layout.addrLen])))
+				break
+			}
+			count--
+			rows = rows[layout.rowSize:]
+		}
+	}
+	return busy
+}
 
 const (
 	tcpTableOwnerPIDListener = 3 // TCP_TABLE_OWNER_PID_LISTENER
@@ -181,7 +212,7 @@ func portConflicts(port int) []string {
 		{windows.AF_INET, "0.0.0.0", 24, 8, 0}, // MIB_TCPROW_OWNER_PID
 		{windows.AF_INET6, "::", 56, 20, 48},   // MIB_TCP6ROW_OWNER_PID
 	} {
-		table := tcpListenerTable(layout.family)
+		table := listenerTable(getExtendedTCPTable, uintptr(layout.family), tcpTableOwnerPIDListener)
 		if len(table) < 4 {
 			continue
 		}
@@ -200,20 +231,17 @@ func portConflicts(port int) []string {
 	return busy
 }
 
-func tcpListenerTable(family int) []byte {
-	var size uint32
-	var table []byte
-	// The first call sizes the buffer. A busy system can add rows before the next call.
-	for range 4 {
-		code, _, _ := getExtendedTCPTable.Call(uintptr(unsafe.Pointer(unsafe.SliceData(table))),
-			uintptr(unsafe.Pointer(&size)), 0, uintptr(family), tcpTableOwnerPIDListener, 0)
-		switch code {
-		case 0:
-			return table
-		case uintptr(windows.ERROR_INSUFFICIENT_BUFFER):
-			table = make([]byte, size)
-		default:
-			return nil
+func listenerTable(proc *windows.LazyProc, family, class uintptr) []byte {
+	size := uint32(4096)
+	for range 3 {
+		buf := make([]byte, size)
+		result, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)), 0, family, class, 0)
+		if result == 0 {
+			return buf
+		}
+		if result != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) || size <= uint32(len(buf)) {
+			break
 		}
 	}
 	return nil

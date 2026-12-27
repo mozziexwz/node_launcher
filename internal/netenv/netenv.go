@@ -26,6 +26,17 @@ type Snapshot struct {
 	Adapters []Adapter
 }
 
+func (s Snapshot) HasPublicIPv6() bool {
+	for _, a := range s.Adapters {
+		for _, ip := range a.Addresses {
+			if ip.To4() == nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Lines formats the adapters, one line each.
 func (s Snapshot) Lines() []string {
 	lines := make([]string, 0, len(s.Adapters))

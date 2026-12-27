@@ -153,6 +153,7 @@ export function Home(props: {
             ))}
             {fixReport.length > 0 && <Banner kind="info" onClose={() => setFixReport([])}>{fixReport.join('；')}</Banner>}
             {error && <Banner kind="error" onClose={() => setError('')}>{error}</Banner>}
+            {running && st.networkWarning && <Banner kind="warn">{st.networkWarning}</Banner>}
             {warnings.map(w => <Banner key={w} kind="warn" onClose={() => setWarnings(ws => ws.filter(x => x !== w))}>{w}</Banner>)}
             {props.check.result && !props.check.result.dns.ok && (
                 <Banner kind="warn" action={{label: '详情', onClick: props.goCheck}}>

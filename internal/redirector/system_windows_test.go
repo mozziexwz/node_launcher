@@ -47,3 +47,19 @@ func TestPortConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPRelayPortConflicts(t *testing.T) {
+	for _, tc := range []struct{ network, host string }{{"udp4", "127.0.0.1"}, {"udp6", "::1"}} {
+		t.Run(tc.network, func(t *testing.T) {
+			socket, err := net.ListenPacket(tc.network, net.JoinHostPort(tc.host, "34011"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			busy := RelayPortConflicts()
+			if !slices.Contains(busy, "UDP 34011（"+tc.host+"）") {
+				t.Fatalf("missing %s: %v", tc.network, busy)
+			}
+		})
+	}
+}

@@ -51,6 +51,7 @@ type fakeRedirector struct {
 	ruleCalls            int
 	startFails           bool
 	relayErr             error
+	relayWarning         string
 	rules                map[uint32]string
 	proxies              map[uint32]bool
 
@@ -187,7 +188,8 @@ func (r *fakeRedirector) Start() bool {
 	return !r.startFails && r.relayErr == nil
 }
 
-func (r *fakeRedirector) RelayStartError() error { return r.relayErr }
+func (r *fakeRedirector) IPv6RelayWarning() string { return r.relayWarning }
+func (r *fakeRedirector) RelayStartError() error   { return r.relayErr }
 
 func (r *fakeRedirector) Stop() bool { r.mu.Lock(); r.record("stop"); r.mu.Unlock(); return true }
 
@@ -237,6 +239,7 @@ type fakeSystem struct {
 	elevated       bool
 	conflicts      []Conflict
 	ensureFirewall func() (bool, error)
+	rollback       func() error
 	maintenance    func()
 	running        []string
 	driverStops    int
@@ -246,11 +249,12 @@ type fakeSystem struct {
 	mu             sync.Mutex
 }
 
-func (s *fakeSystem) EnsureFirewallRule() (bool, error) {
+func (s *fakeSystem) PrepareFirewallRule() (bool, func() error, error) {
 	if s.ensureFirewall != nil {
-		return s.ensureFirewall()
+		ok, err := s.ensureFirewall()
+		return ok, s.rollback, err
 	}
-	return true, nil
+	return true, s.rollback, nil
 }
 
 func (s *fakeSystem) FlushDNSCache() error {
@@ -1796,5 +1800,129 @@ func TestCheckBlamesUDPWhenOnlyTCPAnswers(t *testing.T) {
 	}
 	if r, err := h.c.Check(context.Background()); err != nil || r.ExitIPError == udpBlocked {
 		t.Fatalf("down node blamed on UDP: %v %q", err, r.ExitIPError)
+	}
+}
+
+func TestRelayRollbackOnFailedStart(t *testing.T) {
+	for _, stage := range []string{"verify", "relay", "success"} {
+		t.Run(stage, func(t *testing.T) {
+			calls := 0
+			h := newHarness(t, func(h *harness) {
+				h.sys.rollback = func() error { calls++; return errors.New("rollback error") }
+				if stage == "verify" {
+					h.sys.ensureFirewall = func() (bool, error) { return false, errors.New("verification") }
+				}
+				h.red.startFails = stage == "relay"
+				h.red.relayWarning = "IPv6 UDP 34011"
+			})
+			warnings, err := h.c.Start()
+			if stage == "success" {
+				if err != nil || !slices.Contains(warnings, h.red.relayWarning) {
+					t.Fatal(err, warnings)
+				}
+				if err := h.c.Stop(); err != nil || calls != 0 {
+					t.Fatal(err, calls)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "rollback error") || calls != 1 || h.c.Status().State != StateIdle {
+				t.Fatal(err, calls)
+			}
+		})
+	}
+}
+
+func TestNetworkRecheckSession(t *testing.T) {
+	h := newHarness(t, nil)
+	var changes chan<- struct{}
+	stops := 0
+	h.c.deps.watchNetwork = func(ch chan<- struct{}) (func() error, error) {
+		changes = ch
+		return func() error { stops++; return nil }, nil
+	}
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	old := h.c.session
+	calls := make(chan probe.Proxy, 3)
+	h.c.deps.Checks.Hello = func(p probe.Proxy, _ time.Duration) error {
+		calls <- p
+		return errors.New("offline")
+	}
+	changes <- struct{}{}
+	changes <- struct{}{}
+	select {
+	case p := <-calls:
+		if p.Addr != old.eng.Addr().String() {
+			t.Fatal("wrong proxy")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no check")
+	}
+	for deadline := time.Now().Add(time.Second); h.c.Status().NetworkWarning == ""; {
+		if time.Now().After(deadline) {
+			t.Fatal("missing warning")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if h.c.Status().State != StateRunning {
+		t.Fatal("network event stopped session")
+	}
+	h.c.deps.Checks.Hello = func(probe.Proxy, time.Duration) error { return nil }
+	h.c.recheckNetwork(context.Background(), old, probe.Proxy{})
+	if h.c.Status().NetworkWarning != "" {
+		t.Fatal("warning not cleared")
+	}
+	if err := h.c.Stop(); err != nil || stops != 1 {
+		t.Fatal(stops, err)
+	}
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.c.deps.Checks.Hello = func(probe.Proxy, time.Duration) error { return errors.New("old event") }
+	h.c.recheckNetwork(context.Background(), old, probe.Proxy{})
+	if h.c.Status().NetworkWarning != "" {
+		t.Fatal("stale warning")
+	}
+	if err := h.c.Stop(); err != nil || stops != 2 {
+		t.Fatal(stops, err)
+	}
+}
+
+func TestNetworkWatchFailureIsNonFatal(t *testing.T) {
+	h := newHarness(t, nil)
+	h.c.deps.watchNetwork = func(chan<- struct{}) (func() error, error) { return nil, errors.New("notification unavailable") }
+	warnings, err := h.c.Start()
+	if err != nil || !strings.Contains(strings.Join(warnings, ""), "无法监听网络变化") || h.c.Status().State != StateRunning {
+		t.Fatal(warnings, err)
+	}
+	if err := h.c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNetworkStopWhileRechecking(t *testing.T) {
+	h := newHarness(t, nil)
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h.c.deps.Checks.Hello = func(probe.Proxy, time.Duration) error { close(started); <-release; return errors.New("timeout") }
+	old := h.c.session
+	go func() { defer close(done); h.c.recheckNetwork(context.Background(), old, probe.Proxy{}) }()
+	<-started
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.c.Stop() }()
+	select {
+	case err := <-stopped:
+		close(release)
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("network check blocked stop")
+	}
+	<-done
+	if h.c.Status().NetworkWarning != "" {
+		t.Fatal("stale network error")
 	}
 }

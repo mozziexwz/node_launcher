@@ -1,0 +1,36 @@
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -530,7 +530,7 @@
+
+                 if (action6 == RULE_ACTION_DIRECT)
+                 {
+-                    port_set_direct(sp);
++                    port_set_direct(sp, pid6);
+                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                     continue;
+                 }
+@@ -989,7 +989,7 @@
+                 {
+                     // Cache this decision so all subsequent packets from this port
+                     // fast-path at the top of the outbound branch (zero kernel calls).
+-                    port_set_direct(src_port);
++                    port_set_direct(src_port, pid);
+                     // Unmodified packet no checksum needed
+                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                     continue;
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -229,8 +229,10 @@
+ {
+     return (port_direct_bitmap[p >> 5] >> (p & 31)) & 1;
+ }
+-static __forceinline void port_set_direct(UINT16 p)
++static __forceinline void port_set_direct(UINT16 p, DWORD pid)
+ {
++    // The socket may not be in the owner table yet. Retry on the next packet.
++    if (!pid) return;
+     InterlockedOr(&port_decided_bitmap[p >> 5], (LONG)(1u << (p & 31)));
+     InterlockedOr(&port_direct_bitmap[p >> 5],  (LONG)(1u << (p & 31)));
+ }

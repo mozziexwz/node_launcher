@@ -44,3 +44,15 @@ func TestBrandRedirectorLine(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayWarningProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		mask     uint32
+		tcp, udp bool
+	}{{15, false, false}, {13, true, false}, {7, false, true}, {5, true, true}} {
+		msg := relayWarning(tc.mask)
+		if strings.Contains(msg, "TCP 34010") != tc.tcp || strings.Contains(msg, "UDP 34011") != tc.udp {
+			t.Fatal(tc.mask, msg)
+		}
+	}
+}

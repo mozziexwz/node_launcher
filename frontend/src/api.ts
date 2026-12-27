@@ -18,6 +18,7 @@ export interface Status {
     downloadRate: number
     systemProxy: string[] | null // system proxy endpoints being taken over
     transport: Transport | '' // in use while accelerating, else ''
+    networkWarning: string
     lastError: string
     addons: Record<string, boolean>
 }

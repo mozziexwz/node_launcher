@@ -60,6 +60,7 @@ func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareR
 			return coreAdapter{core}, nil
 		},
 		PrepareRuntime: prepareRuntime,
+		watchNetwork:   winsys.WatchNetwork,
 		SystemProxies:  sysproxy.Current,
 		Environment:    EnvironmentLines,
 		System:         windowsSystem{},
@@ -67,6 +68,41 @@ func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareR
 }
 
 type coreAdapter struct{ core *redirector.Core }
+
+const (
+	relayTCP6 = 1 << 1
+	relayUDP6 = 1 << 3
+	relayIPv6 = relayTCP6 | relayUDP6
+)
+
+func (a coreAdapter) IPv6RelayWarning() string {
+	mask, ok := a.core.GetRelayStatus()
+	if !ok {
+		return "分流核心版本较旧，无法核实 IPv6 中继状态，请使用启动器自带的分流核心。"
+	}
+	if mask&relayIPv6 == relayIPv6 {
+		return ""
+	}
+	network, err := netenv.Collect()
+	if err == nil && !network.HasPublicIPv6() {
+		return ""
+	}
+	return relayWarning(mask)
+}
+
+func relayWarning(mask uint32) string {
+	var missing []string
+	if mask&relayTCP6 == 0 {
+		missing = append(missing, "TCP 34010")
+	}
+	if mask&relayUDP6 == 0 {
+		missing = append(missing, "UDP 34011")
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return "IPv6 中继监听失败，相关的 IPv6 加速流量已阻断。请检查 " + strings.Join(missing, "、") + " 端口占用后重新加速。"
+}
 
 func (a coreAdapter) Prepare() {
 	a.core.EnableLogs(true)
@@ -170,12 +206,12 @@ func (windowsSystem) Elevated() bool { return winsys.IsElevated() }
 
 func (windowsSystem) FlushDNSCache() error { return winsys.FlushDNSCache() }
 
-func (windowsSystem) EnsureFirewallRule() (bool, error) {
+func (windowsSystem) PrepareFirewallRule() (bool, func() error, error) {
 	exePath, err := os.Executable()
 	if err != nil {
-		return false, fmt.Errorf("无法确定启动器路径：%w", err)
+		return false, nil, fmt.Errorf("无法确定启动器路径：%w", err)
 	}
-	return winsys.EnsureFirewallRule(redirector.FirewallRuleNames(exePath)[0], exePath)
+	return winsys.PrepareFirewallRule(redirector.FirewallRuleNames(exePath)[0], exePath)
 }
 
 func (windowsSystem) DriverUnloading() bool {
